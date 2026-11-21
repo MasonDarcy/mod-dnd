@@ -23,6 +23,7 @@
 #include "Chat.h"
 #include "Creature.h"
 #include "DatabaseEnv.h"
+#include "Group.h"
 #include "Item.h"
 #include "Mail.h"
 #include "Map.h"
@@ -56,6 +57,20 @@ namespace Dnd
         // a thread's turning point: a banner for everyone online, and a letter with a reward for every character
         struct Milestone { std::string id, cond, title, headline, subject, letter; uint32 sender = 0, money = 0, item = 0; };
         std::vector<Milestone> sMilestones;
+        // a quest's stage (tools/quests.py): fires once, in order, the first time its condition holds
+        struct Stage
+        {
+            std::string id, quest, cond, effects;
+            uint32 xp = 0, zone = 0;
+            std::vector<std::pair<uint32, uint32>> items;        // to whoever did it (item, count)
+        };
+        std::vector<Stage> sStages;
+        // a place the story waits for someone to reach ("reached:<id>"), once its condition holds
+        struct Place { std::string id, cond, text; uint32 map = 0; float x = 0, y = 0, z = 0, radius = 10.f; };
+        std::vector<Place> sPlaces;
+        std::unordered_map<ObjectGuid, std::set<std::string>> sStagePaid;   // the stages whose XP a character has had
+        std::unordered_map<ObjectGuid, uint32> sPlaceTimer;
+        bool sCheckingStages = false;
         std::map<std::string, int> sState;
         std::string sLeanNeg = "Ruthless", sLeanPos = "Merciful";
         struct LogEntry { uint32 at; std::string who, kind, text; };
@@ -213,6 +228,21 @@ namespace Dnd
         else if (c.rfind("found:", 0) == 0)
             v = TreatFlagTaken(c.substr(6));     // (the Journal's, a rumour's, a spawn's: anyone took it. A conversation
                                                  // asks the clues instead - IsStoryCond says no - which counts a bot's own)
+        else if (c.rfind("stage:", 0) == 0)
+            v = StoryValue("@stage:" + c.substr(6)) > 0;
+        else if (c.rfind("reached:", 0) == 0)
+            v = StoryValue("@reached:" + c.substr(8)) > 0;
+        else if (c.rfind("count:", 0) == 0)
+        {
+            // "count:a|b|c>=2": how many of the conditions hold (a preparation: two of the three things found or done)
+            std::string body = c.substr(6);
+            std::size_t ge = body.find(">=");
+            int need = ge == std::string::npos ? 1 : std::atoi(body.c_str() + ge + 2);
+            int n = 0;
+            for (std::string const& part : Split(body.substr(0, ge), '|'))
+                n += StoryCond(part) ? 1 : 0;
+            v = n >= need;
+        }
         else
             return true;                         // (not the story's: a clue or a find - the conversation decides those)
         return v != neg;
@@ -229,7 +259,33 @@ namespace Dnd
     bool IsStoryCond(std::string const& c)
     {
         std::string b = !c.empty() && c[0] == '!' ? c.substr(1) : c;
-        return b.rfind("story:", 0) == 0 || b.rfind("rep:", 0) == 0 || b.rfind("lean", 0) == 0 || b.rfind("resolved:", 0) == 0;
+        return b.rfind("story:", 0) == 0 || b.rfind("rep:", 0) == 0 || b.rfind("lean", 0) == 0 || b.rfind("resolved:", 0) == 0 ||
+            b.rfind("stage:", 0) == 0 || b.rfind("reached:", 0) == 0 || b.rfind("count:", 0) == 0;
+    }
+
+    bool HasItemNeed(Player* p, std::string const& spec)
+    {
+        std::size_t x = spec.find('x');
+        uint32 item = uint32(std::atoi(spec.c_str()));
+        uint32 count = x == std::string::npos ? 1 : uint32(std::max(1, std::atoi(spec.c_str() + x + 1)));
+        return p && item && p->GetItemCount(item, false) >= count;
+    }
+
+    // into the bags - or, when they're full, by post (a story's gift happens once: it mustn't be lost)
+    static void GiveOrMail(Player* p, uint32 item, uint32 count)
+    {
+        if (p->AddItem(item, count))
+            return;
+        CharacterDatabaseTransaction trans = CharacterDatabase.BeginTransaction();
+        MailDraft draft("Kept for you", "Your bags were full, so this was sent on.");
+        if (Item* it = Item::CreateItem(item, count))
+        {
+            it->SaveToDB(trans);
+            draft.AddItem(it);
+        }
+        draft.SendMailTo(trans, MailReceiver(p), MailSender(MAIL_NORMAL, 0), MAIL_CHECK_MASK_COPIED);
+        CharacterDatabase.CommitTransaction(trans);
+        Log(p, "|cffff8040Your bags are full - it was sent to your mailbox.|r");
     }
 
     // (the story key behind a flag: "story:" flags are stored by their bare name)
@@ -292,6 +348,11 @@ namespace Dnd
                 wasAbsent.insert(enc);
         for (std::string const& e : Split(effects, ','))
         {
+            if (e.rfind("@stage:", 0) == 0 || e.rfind("@reached:", 0) == 0)
+            {
+                Store(e, 1);                     // a quest's stage done (CheckStages), a place reached (UpdatePlaces)
+                continue;
+            }
             if (e.empty() || e[0] == '@')
                 continue;                        // ("@find": nothing to set - only see what follows from it)
             if (e.rfind("rep:", 0) == 0)
@@ -313,6 +374,20 @@ namespace Dnd
             }
             else if (e.rfind("lean", 0) == 0 && (e.size() > 4 && (e[4] == '+' || e[4] == '-')))
                 Store("lean", std::clamp(StoryValue("lean") + std::atoi(e.c_str() + 4), -10, 10));
+            else if (e.rfind("take:", 0) == 0 || e.rfind("give:", 0) == 0)
+            {
+                // a hand-in ("take:<item>[xN]", from whoever reached it) or something handed over ("give:...")
+                std::string spec = e.substr(5);
+                std::size_t x = spec.find('x');
+                uint32 item = uint32(std::atoi(spec.c_str()));
+                uint32 count = x == std::string::npos ? 1 : uint32(std::max(1, std::atoi(spec.c_str() + x + 1)));
+                if (!by || !item)
+                    continue;
+                if (e[0] == 't')
+                    by->DestroyItemCount(item, count, true);
+                else
+                    GiveOrMail(by, item, count);
+            }
             else if (e[0] == '!')
                 Store("story:" + e.substr(1), 0);
             else if (std::size_t eq = e.find('='); eq != std::string::npos)
@@ -348,6 +423,7 @@ namespace Dnd
             if (p && p->IsInWorld())
                 PushJournal(p);
         CheckMilestones(true);
+        CheckStages(by);
     }
 
     void StoryOutcome(uint32 encounterId, std::string const& how, Player* by)
@@ -366,6 +442,124 @@ namespace Dnd
         {
             ApplyWorld();
             CheckMilestones(true);               // (a milestone can wait on an encounter being resolved)
+            CheckStages(by);                     // (and so can a quest's stage)
+        }
+    }
+
+    // ------------------------------------------------------------------ the quests' stages
+    // Each fires once, the first time its condition holds (it includes "stage:<the one before>": they go in order). A
+    // stage's effects may make the next one true at once - so round again until nothing fires. Its XP goes to every
+    // character (CreditStages: the ones online now, the rest when they log in - one shared world, like an encounter the
+    // story takes away); its items to whoever did it and their group nearby.
+    void CheckStages(Player* by)
+    {
+        if (sCheckingStages || (by && Test::IsBot(by->GetGUID())))
+            return;
+        for (;;)
+        {
+            Stage const* next = nullptr;
+            for (Stage const& s : sStages)
+                if (!StoryValue("@stage:" + s.id) && StoryConds(s.cond))
+                {
+                    next = &s;
+                    break;
+                }
+            if (!next)
+                break;
+            Stage const& s = *next;
+            FileLog(Acore::StringFormat("story: stage {} ({})", s.id, by ? by->GetName() : std::string("the world")));
+            // marked and its effects applied as one change (the Journal sees the new entries; the world follows); the
+            // StoryApply would call back in here - this loop goes round instead
+            sCheckingStages = true;
+            StoryApply("@stage:" + s.id + (s.effects.empty() ? std::string() : "," + s.effects), by);
+            sCheckingStages = false;
+            {
+                if (by && !s.items.empty())
+                {
+                    std::vector<Player*> doers{ by };
+                    if (Group* g = by->GetGroup())
+                        for (GroupReference* ref = g->GetFirstMember(); ref; ref = ref->next())
+                            if (Player* m = ref->GetSource(); m && m != by && m->IsInWorld() && m->GetMap() == by->GetMap() &&
+                                m->GetExactDist(by) < 60.f)
+                                doers.push_back(m);
+                    for (Player* d : doers)
+                        for (auto const& [item, count] : s.items)
+                        {
+                            GiveOrMail(d, item, count);
+                            if (ItemTemplate const* t = sObjectMgr->GetItemTemplate(item))
+                                Log(d, Acore::StringFormat("|cffffd100{}: {}{}.|r", s.quest, t->Name1,
+                                    count > 1 ? Acore::StringFormat(" x{}", count) : std::string()));
+                        }
+                }
+                for (auto const& [guid, p] : ObjectAccessor::GetPlayers())
+                    if (p && p->IsInWorld())
+                        CreditStages(p);
+            }
+        }
+    }
+
+    // the XP of every stage that has fired, once to each character (dnd_character_stage)
+    void CreditStages(Player* p)
+    {
+        if (!p || Test::IsBot(p->GetGUID()))
+            return;
+        auto itr = sStagePaid.find(p->GetGUID());
+        if (itr == sStagePaid.end())
+        {
+            itr = sStagePaid.emplace(p->GetGUID(), std::set<std::string>()).first;
+            if (QueryResult r = CharacterDatabase.Query("SELECT stage FROM dnd_character_stage WHERE guid = {}", p->GetGUID().GetCounter()))
+                do
+                    itr->second.insert(r->Fetch()[0].Get<std::string>());
+                while (r->NextRow());
+        }
+        for (Stage const& s : sStages)
+        {
+            if (!s.xp || itr->second.count(s.id) || !StoryValue("@stage:" + s.id))
+                continue;
+            itr->second.insert(s.id);
+            std::string id = s.id;
+            CharacterDatabase.EscapeString(id);
+            CharacterDatabase.Execute("REPLACE INTO dnd_character_stage (guid, stage) VALUES ({}, '{}')", p->GetGUID().GetCounter(), id);
+            Log(p, Acore::StringFormat("|cff40ff40{}: +{} XP|r", s.quest, s.xp));
+            p->GiveXP(s.xp, nullptr);
+        }
+    }
+
+    uint32 QuestXp(uint32 zone)
+    {
+        uint32 n = 0;
+        for (Stage const& s : sStages)
+            if (s.zone == zone)
+                n += s.xp;
+        return n;
+    }
+
+    void ForgetStagesPaid(ObjectGuid guid) { sStagePaid.erase(guid); sPlaceTimer.erase(guid); }
+
+    // the story's places: walking into one (once its condition holds) is "reached:<id>" - for everyone, once
+    void UpdatePlaces(Player* p, uint32 diff)
+    {
+        if (sPlaces.empty() || !p || !p->IsAlive())
+            return;
+        bool bot = Test::IsBot(p->GetGUID());    // (a bot reaches only the self-test's own places: "test...")
+        uint32& t = sPlaceTimer[p->GetGUID()];
+        t += diff;
+        if (t < 1000)
+            return;
+        t = 0;
+        for (Place const& pl : sPlaces)
+        {
+            if ((bot && pl.id.rfind("test", 0) != 0) || pl.map != p->GetMapId() || p->GetExactDist(pl.x, pl.y, pl.z) > pl.radius)
+                continue;
+            std::string key = "@reached:" + pl.id;
+            if (StoryValue(key) || !StoryConds(pl.cond))
+                continue;
+            if (!pl.text.empty())
+            {
+                Log(p, "|cffc8b890" + pl.text + "|r");
+                StoryLog(p->GetName(), "reached", pl.text);
+            }
+            StoryApply(key, p);                  // (the world, the Journal and the quests' stages follow)
         }
     }
 
@@ -557,6 +751,34 @@ namespace Dnd
             do
                 sRumors.push_back({ r->Fetch()[0].Get<uint32>(), r->Fetch()[1].Get<std::string>(), r->Fetch()[2].Get<std::string>() });
             while (r->NextRow());
+        sStages.clear();
+        if (QueryResult r = WorldDatabase.Query("SELECT id, quest, cond, effects, xp, items, zone FROM dnd_story_stage ORDER BY sort"))
+            do
+            {
+                Field* f = r->Fetch();
+                Stage s;
+                s.id = f[0].Get<std::string>();
+                s.quest = f[1].Get<std::string>();
+                s.cond = f[2].Get<std::string>();
+                s.effects = f[3].Get<std::string>();
+                s.xp = f[4].Get<uint32>();
+                s.zone = f[6].Get<uint32>();
+                for (std::string const& part : Split(f[5].Get<std::string>(), ','))   // "118:1,2514:2"
+                    if (std::size_t colon = part.find(':'); colon != std::string::npos)
+                        s.items.emplace_back(uint32(std::atoi(part.c_str())), uint32(std::atoi(part.c_str() + colon + 1)));
+                sStages.push_back(std::move(s));
+            } while (r->NextRow());
+        sPlaces.clear();
+        if (QueryResult r = WorldDatabase.Query("SELECT id, cond, text, map, x, y, z, radius FROM dnd_story_place"))
+            do
+            {
+                Field* f = r->Fetch();
+                sPlaces.push_back({ f[0].Get<std::string>(), f[1].Get<std::string>(), f[2].Get<std::string>(), f[3].Get<uint32>(),
+                    f[4].Get<float>(), f[5].Get<float>(), f[6].Get<float>(), f[7].Get<float>() });
+            } while (r->NextRow());
+        CharacterDatabase.DirectExecute("CREATE TABLE IF NOT EXISTS dnd_character_stage (guid INT UNSIGNED NOT NULL, "
+            "stage VARCHAR(64) NOT NULL, PRIMARY KEY (guid, stage)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
+        sStagePaid.clear();
         // the story so far (one shared world: the characters database keeps it)
         CharacterDatabase.DirectExecute("CREATE TABLE IF NOT EXISTS dnd_story_state (flag VARCHAR(80) NOT NULL, value INT NOT NULL, "
             "at INT UNSIGNED NOT NULL DEFAULT 0, PRIMARY KEY (flag)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
@@ -575,12 +797,35 @@ namespace Dnd
             do
                 sState[r->Fetch()[0].Get<std::string>()] = r->Fetch()[1].Get<int32>();
             while (r->NextRow());
-        LOG_INFO("module", "mod-dnd: the story - {} factions, {} threads, {} outcomes, {} story flags set, {} milestones",
-            sFactions.size(), sThreads.size(), sOutcomes.size(), sState.size(), sMilestones.size());
+        LOG_INFO("module", "mod-dnd: the story - {} factions, {} threads, {} outcomes, {} story flags set, {} milestones, {} quest "
+            "stages, {} places", sFactions.size(), sThreads.size(), sOutcomes.size(), sState.size(), sMilestones.size(),
+            sStages.size(), sPlaces.size());
         CheckMilestones(false);                  // (what the party earned before milestones existed, or while it was down)
     }
 
     // the self-test's: a story flag set or cleared directly (no outcome, no journal), and forgetting what it set
     void StoryTestSet(std::string const& key, int value) { Store(key, value); }
+    // a stage or a place of the self-test's own (ids "test..."), and taking them all away again
+    void StoryTestStage(std::string const& id, std::string const& cond, std::string const& effects, uint32 xp, uint32 item)
+    {
+        Stage s;
+        s.id = id;
+        s.quest = "Test Quest";
+        s.cond = cond;
+        s.effects = effects;
+        s.xp = xp;
+        if (item)
+            s.items.emplace_back(item, 1);
+        sStages.push_back(s);
+    }
+    void StoryTestPlace(std::string const& id, uint32 map, float x, float y, float z, float radius, std::string const& cond)
+    {
+        sPlaces.push_back({ id, cond, "", map, x, y, z, radius });
+    }
+    void StoryTestClearQuests()
+    {
+        std::erase_if(sStages, [](Stage const& s) { return s.id.rfind("test", 0) == 0; });
+        std::erase_if(sPlaces, [](Place const& p) { return p.id.rfind("test", 0) == 0; });
+    }
     void StoryTestCheckMilestones() { CheckMilestones(true); }
 }

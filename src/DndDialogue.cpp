@@ -8,6 +8,7 @@
  * or to a peaceful resolution (-2: the encounter counts as cleared and pays its full XP, as in BG3).
  */
 #include "Dnd.h"
+#include <map>
 
 #include "Creature.h"
 #include "DatabaseEnv.h"
@@ -68,6 +69,7 @@ namespace Dnd
         std::vector<uint32> leaves;          // members who walk off when this line is reached (0 = everyone)
         int patience = 0;                    // change to the talker's patience on reaching this line
         std::string story;                   // what reaching it does to the story (once, the first time anyone does)
+        std::string wound;                   // dice every enemy takes if a fight starts from this talk after this line
         std::vector<DialogueOption> options;
     };
 
@@ -83,6 +85,7 @@ namespace Dnd
         bool secured = false;                // offered a no-roll way out to PEACE: later failures don't start fights
         bool wagering = false;               // a wager's hand is being played (the talk waits for WagerResult)
         int32 wagerWin = 0, wagerLose = 0;   // where the talk goes on a win / a loss (a push comes back here)
+        std::string wound;                   // dice the enemies take if this talk turns into a fight (a line's `wound`)
         uint32 rollDue = 0;                  // a check was rolled: its outcome waits until the addon's d20 has shown the
         int32 rollNext = 0;                  // verdict (getMSTime), then the talk goes to rollNext (ResolveRoll)
         uint32 townSpawn = 0;                // a villager's chat (no encounter): PEACE pays their gift, SOUR closes it
@@ -255,7 +258,8 @@ namespace Dnd
 
     // For the character sheet, after the saves (DndRules.cpp SendSaves), the server's own numbers:
     //   SX^<18 skill bonuses, sSkills order, ','>^<18 flags: 0 none, 1 proficient, 2 expertise, 3 half (Jack of All Trades)>
-    //   SD^<initiative>^<passive Perception>^<passive Insight>^<passive Investigation>^<resistances, ','>
+    //   SD^<initiative>^<passive Perception>^<passive Insight>^<passive Investigation>^<resistances, ','>^<items that set an
+    //       ability higher than the character's own: "i:score:name;...">
     void SendDetails(Player* p)
     {
         std::string bonuses, flags;
@@ -271,8 +275,55 @@ namespace Dnd
         for (int t = 0; t < DMG_TYPE_COUNT; ++t)
             if (BoonResists(p, DmgType(t)) || ItemResists(p, DmgType(t)) || RacialResists(p, DmgType(t)))
                 resists += (resists.empty() ? "" : ",") + std::string(DmgTypeNames[t]);
-        Send(p, Acore::StringFormat("SD^{}^{}^{}^{}^{}", InitiativeBonus(p), 10 + SkillBonusByName(p, "Perception"),
-            10 + SkillBonusByName(p, "Insight"), 10 + SkillBonusByName(p, "Investigation"), resists));
+        // the abilities an item sets higher than the character's own: "4:17:Scholar's Circlet;..." (the sheet says why)
+        std::string items;
+        for (int a = 0; a < ABILITY_COUNT; ++a)
+            if (int n = ItemScore(p, Ability(a)); n > GetSheet(p).abil[a])
+            {
+                std::string name = ItemScoreSource(p, Ability(a));
+                for (char& ch : name)
+                    if (ch == '^' || ch == ';' || ch == ':')
+                        ch = ' ';
+                items += (items.empty() ? "" : ";") + Acore::StringFormat("{}:{}:{}", a + 1, n, name);
+            }
+        Send(p, Acore::StringFormat("SD^{}^{}^{}^{}^{}^{}", InitiativeBonus(p), 10 + SkillBonusByName(p, "Perception"),
+            10 + SkillBonusByName(p, "Insight"), 10 + SkillBonusByName(p, "Investigation"), resists, items));
+        SendMagicGear(p);
+    }
+
+    // The magic the character has on (the sheet's Active Effects): "SG" clears the list, then one
+    //   SG^<a attuned | x worn but not working (attunement full) | w a +N weapon | e an elixir>^<name>^<what it does>
+    // a line each, in the order EachItemEffect (DndRules.cpp) counts them against attunement.
+    void SendMagicGear(Player* p)
+    {
+        auto clean = [](std::string s, std::size_t max)
+        {
+            for (char& ch : s)
+                if (ch == '^' || ch == '\n' || ch == '\r')
+                    ch = ' ';
+            return s.size() > max ? s.substr(0, max - 3) + "..." : s;
+        };
+        auto line = [&](char state, ItemTemplate const* t, std::string const& what)
+        {
+            Send(p, Acore::StringFormat("SG^{}^{}^{}", state, clean(t->Name1, 60), clean(what, 170)));
+        };
+        Send(p, "SG");
+        int attuned = 0;
+        for (uint8 slot = EQUIPMENT_SLOT_START; slot < EQUIPMENT_SLOT_END; ++slot)
+        {
+            Item* item = p->GetItemByPos(INVENTORY_SLOT_BAG_0, slot);
+            if (!item)
+                continue;
+            ItemTemplate const* t = item->GetTemplate();
+            if (NeedsAttunement(t->ItemId))
+                line(++attuned > ATTUNEMENT_SLOTS ? 'x' : 'a', t, t->Description);
+            else if (int magic = MagicBonus(p, slot))
+                line('w', t, Acore::StringFormat("+{} to attack and damage rolls with it (the item's \"hit rating\" line is this "
+                    "bonus).", magic));
+        }
+        if (uint32 elixir = ActiveElixir(p))
+            if (ItemTemplate const* t = sObjectMgr->GetItemTemplate(elixir))
+                line('e', t, t->Description);
     }
 
     void PushSkills(Player* p)
@@ -426,7 +477,8 @@ namespace Dnd
     void LoadDialogue()
     {
         sNodes.clear();
-        if (QueryResult r = WorldDatabase.Query("SELECT id, text, shot, actor, emote, sets, patience, leaves, story FROM dnd_dialogue_node"))
+        if (QueryResult r = WorldDatabase.Query("SELECT id, text, shot, actor, emote, sets, patience, leaves, story, wound "
+                                                "FROM dnd_dialogue_node"))
         {
             do
             {
@@ -440,6 +492,7 @@ namespace Dnd
                 n.sets = f[5].Get<std::string>();
                 n.patience = f[6].Get<int32>();
                 n.story = f[8].Get<std::string>();
+                n.wound = f[9].Get<std::string>();
                 std::string leaves = f[7].Get<std::string>();
                 for (std::string_view v : Acore::Tokenize(leaves, ',', false))
                     if (!v.empty())
@@ -604,6 +657,13 @@ namespace Dnd
             return false;
         for (std::string const& c : o.need)
         {
+            bool negated = !c.empty() && c[0] == '!';
+            if (std::string_view b = negated ? std::string_view(c).substr(1) : std::string_view(c); b.rfind("has:", 0) == 0)
+            {
+                if (HasItemNeed(p, std::string(b.substr(4))) == negated)
+                    return false;                // "has:<item>[xN]": the one talking carries it (a hand-in)
+                continue;
+            }
             if (IsStoryCond(c))
             {
                 if (!StoryCond(c))
@@ -671,6 +731,8 @@ namespace Dnd
         // what this line does to the story (never a self-test bot's walk through it)
         if (!n.story.empty() && !Test::IsBot(p->GetGUID()))
             StoryNodeReached(n.id, n.story, p);
+        if (!n.wound.empty())
+            t.wound = n.wound;                   // (an ice ledge brought down on it: if this comes to a fight, it starts hurt)
         // what this line teaches, and what it does to the talker's patience
         bool learned = false;
         for (std::string_view v : Acore::Tokenize(n.sets, ',', false))
@@ -770,7 +832,7 @@ namespace Dnd
                 if (SkillDef const* sk = FindSkill(o.skill))
                 {
                     skill = sk->name;
-                    dc = o.dc;
+                    dc = t.encounterId ? TalkDc(o.dc) : o.dc;    // (an encounter's: the host's difficulty)
                     bonus = SkillBonus(p, *sk);
                 }
             bool attack = o.skill.empty() && (o.nextOk == NEXT_FIGHT || o.nextOk == NEXT_AMBUSH);
@@ -878,7 +940,20 @@ namespace Dnd
             Watch(pl, talker, t);
     }
 
-    static void StartFight(Player* p, Creature* speaker, EncounterDef const& def, bool ambush = false, bool surprisedUs = false)
+    // "4d10" / "2d6+3": the engine's dice (a self-test can rig them)
+    static int RollWound(std::string const& dice)
+    {
+        int n = 0, sides = 0, plus = 0;
+        if (std::sscanf(dice.c_str(), "%dd%d+%d", &n, &sides, &plus) < 2 || n <= 0 || sides <= 0)
+            return 0;
+        int total = plus;
+        for (int i = 0; i < n; ++i)
+            total += D(sides);
+        return total;
+    }
+
+    static void StartFight(Player* p, Creature* speaker, EncounterDef const& def, bool ambush = false, bool surprisedUs = false,
+                           std::string const& wound = "")
     {
         Creature* source = nullptr;
         for (Creature* c : GroupOf(p->GetMap(), def))
@@ -890,7 +965,23 @@ namespace Dnd
             }
         if (!source)
             return;                          // everyone walked off
+        // what the talk did to them first (a line's wound): rolled now, as it happens - before initiative - and taken
+        // once the fight has set their hit points; every enemy takes it, but it never kills: they start hurt
+        std::map<ObjectGuid, int> hurt;
+        if (!wound.empty())
+            for (Creature* c : GroupOf(p->GetMap(), def))
+                if (!IsLeaving(c->GetGUID()) && c->IsAlive())
+                    hurt[c->GetGUID()] = RollWound(wound);
         StartEncounter(source, p);
+        for (auto const& [guid, roll] : hurt)
+            if (Creature* u = ObjectAccessor::GetCreature(*p, guid); u && u->IsAlive())
+            {
+                int dmg = std::min<int>(roll, int(u->GetHealth()) - 1);
+                if (dmg <= 0)
+                    continue;
+                u->ModifyHealth(-dmg);
+                Log(p, Acore::StringFormat("|cffffd100{} starts the fight hurt: {} damage ({}).|r", u->GetName(), dmg, wound));
+            }
         if (surprisedUs)                         // they come at you before you're ready: the players are Surprised
         {
             if (Encounter* e = EncounterOf(source->GetGUID()))
@@ -1182,21 +1273,23 @@ namespace Dnd
                 adv = 1;                         // Aspect of the Bear
             if (s && ItemSkillAdvantage(p, s->name))
                 adv = 1;                         // gear that gives advantage on this skill
+            // an encounter's talk checks are as hard as the host's difficulty says (TalkDc); a villager's, as written
+            int dc = t.encounterId ? TalkDc(opt->dc) : opt->dc;
             D20Result r = RollD20(bonus, adv);
-            bool ok = r.natural == 20 || (r.natural != 1 && r.total >= opt->dc);
-            if (!ok && r.natural != 1 && HeldInspiration(p) && r.total + HeldInspiration(p) >= opt->dc)
+            bool ok = r.natural == 20 || (r.natural != 1 && r.total >= dc);
+            if (!ok && r.natural != 1 && HeldInspiration(p) && r.total + HeldInspiration(p) >= dc)
             {
                 int bi = SpendInspiration(p, "the check");
                 r.total += bi;
                 r.text += Acore::StringFormat(" + {} (Bardic Inspiration) = {}", bi, r.total);
-                ok = r.total >= opt->dc;
+                ok = r.total >= dc;
             }
-            std::string rollLine = Acore::StringFormat("   {} check (DC {}): {} - {}", opt->skill, opt->dc, r.text,
+            std::string rollLine = Acore::StringFormat("   {} check (DC {}): {} - {}", opt->skill, dc, r.text,
                 ok ? "|cff40ff40SUCCESS|r" : "|cffff4040FAILURE|r");
             Log(p, rollLine);
             LogWatchers(p, Acore::StringFormat("   {}'s{}", p->GetName(), rollLine.substr(2)));
             for (Player* to : Audience(p))
-                Send(to, Acore::StringFormat("DR^{}^{}^{}^{}^{}", opt->skill, r.natural, bonus, opt->dc, ok ? 1 : 0));
+                Send(to, Acore::StringFormat("DR^{}^{}^{}^{}^{}", opt->skill, r.natural, bonus, dc, ok ? 1 : 0));
             next = ok ? opt->nextOk : opt->nextFail;
             if (!ok && t.secured && def && LeadsToFight(next))
             {
@@ -1268,7 +1361,7 @@ namespace Dnd
         else if (next == NEXT_FIGHT || next == NEXT_AMBUSH)
         {
             CloseDialogue(p, false);
-            StartFight(p, speaker, *def, next == NEXT_AMBUSH);
+            StartFight(p, speaker, *def, next == NEXT_AMBUSH, false, t.wound);
         }
         else if (next == NEXT_PEACE || next == NEXT_SOUR)
         {
@@ -1364,15 +1457,21 @@ namespace Dnd
         std::string gift, after;
         std::string games;                   // tavern games on offer: "dice,cards", "drink" (DndTavern.cpp)
         uint32 zone = 0;                     // only villagers in this zone (0: anywhere) - a town's own voice
+        uint32 questNode = 0;                // their quest options alone (tools/quests.py talk()): a settled talk's way back in
+        struct Gift { uint32 money, item; std::string text; };
+        std::vector<Gift> otherGifts;        // what else it may give instead (tools/townsfolk.py GIFT_POOLS)
     };
     static std::vector<TownRole> sRoles;
     static std::string TownGames(int role);
     static std::unordered_map<ObjectGuid, std::unordered_map<uint32, uint8>> sTownDone;   // spawn -> 1 won, 2 lost
     // the open lands with villagers to talk to: Dun Morogh (Coldridge included; Ironforge is a zone of its own), Loch Modan
-    // Dun Morogh, Loch Modan, Wetlands, Arathi, Searing Gorge, Ironforge, Stormwind, Elwynn Forest
+    // Dun Morogh, Loch Modan, Wetlands, the Badlands (its camps), Arathi, Searing Gorge, Ironforge, Stormwind, Elwynn Forest;
+    // and the endgame capitals - the Undercity, Thunder Bluff, Orgrimmar - whose only villagers are the party's contacts
+    // (tools/endgame.py CONTACTS)
     static bool IsTownZone(uint32 zone)
     {
-        return zone == 1 || zone == 38 || zone == 11 || zone == 45 || zone == 51 || zone == 1537 || zone == 1519 || zone == 12;
+        return zone == 1 || zone == 38 || zone == 11 || zone == 3 || zone == 45 || zone == 51 || zone == 1537 || zone == 1519 ||
+            zone == 12 || zone == 1497 || zone == 1638 || zone == 1637;
     }
 
     static bool IsFactionKey(std::string const& k)
@@ -1380,14 +1479,30 @@ namespace Dnd
         return k.size() > 1 && k[0] == 'f' && std::all_of(k.begin() + 1, k.end(), [](char ch) { return std::isdigit((unsigned char)ch); });
     }
 
+    std::vector<uint32> TownGiftItems(std::string const& role)
+    {
+        std::vector<uint32> out;
+        for (TownRole const& r : sRoles)
+            if (r.role == role)
+            {
+                out.push_back(r.item);
+                for (TownRole::Gift const& g : r.otherGifts)
+                    out.push_back(g.item);
+                break;
+            }
+        return out;
+    }
+
     void LoadTownsfolk()
     {
         sRoles.clear();
-        if (QueryResult r = WorldDatabase.Query("SELECT role, keywords, nodes, money, item, gift, after_text, games, zone FROM dnd_townsfolk_role ORDER BY ord"))
+        std::unordered_map<uint32, std::size_t> byOrd;
+        if (QueryResult r = WorldDatabase.Query("SELECT role, keywords, nodes, money, item, gift, after_text, games, zone, ord, quest_node FROM dnd_townsfolk_role ORDER BY ord"))
         {
             do
             {
                 Field* f = r->Fetch();
+                byOrd[f[9].Get<uint32>()] = sRoles.size();
                 TownRole role;
                 role.role = f[0].Get<std::string>();
                 std::string keys = f[1].Get<std::string>(), nodes = f[2].Get<std::string>();
@@ -1410,10 +1525,24 @@ namespace Dnd
                 role.after = f[6].Get<std::string>();
                 role.games = f[7].Get<std::string>();
                 role.zone = f[8].Get<uint32>();
+                role.questNode = f[10].Get<uint32>();
                 if (role.nodes.empty())
+                {
                     LOG_ERROR("module", "mod-dnd: townsfolk role '{}' has no dialogue", role.role);
+                    byOrd.erase(f[9].Get<uint32>());
+                }
                 else
                     sRoles.push_back(std::move(role));
+            } while (r->NextRow());
+        }
+        if (QueryResult r = WorldDatabase.Query("SELECT ord, money, item, gift FROM dnd_townsfolk_gift"))
+        {
+            do
+            {
+                Field* f = r->Fetch();
+                auto at = byOrd.find(f[0].Get<uint32>());
+                if (at != byOrd.end())
+                    sRoles[at->second].otherGifts.push_back({ f[1].Get<uint32>(), f[2].Get<uint32>(), f[3].Get<std::string>() });
             } while (r->NextRow());
         }
         LOG_INFO("module", "mod-dnd: {} townsfolk roles", sRoles.size());
@@ -1421,7 +1550,7 @@ namespace Dnd
 
     static int TownRoleOf(Creature* c)
     {
-        if (!c || !c->IsInWorld() || c->GetMapId() != 0 || !c->GetSpawnId() || c->IsPet() || c->IsSummon())
+        if (!c || !c->IsInWorld() || c->GetMapId() > 1 || !c->GetSpawnId() || c->IsPet() || c->IsSummon())
             return -1;
         CreatureTemplate const* ct = c->GetCreatureTemplate();
         if (!ct || ct->type != CREATURE_TYPE_HUMANOID || c->GetScriptName() == "npc_dnd_combatant" ||
@@ -1492,8 +1621,30 @@ namespace Dnd
         TownRole const& r = sRoles[role];
         c->SetFacingToObject(p);
         auto& done = sTownDone[p->GetGUID()];
-        if (done.count(c->GetSpawnId()))
+        Talk& t = sTalks[p->GetGUID()];
+        t = Talk();
+        t.townSpawn = c->GetSpawnId();
+        t.townRole = role;
+        t.node = r.nodes[c->GetSpawnId() % r.nodes.size()];
+        t.speaker = c->GetGUID();
+        for (std::string const& f : TreatFlags(p))
+            t.clues.insert("found:" + f);
+        if (!Test::IsBot(p->GetGUID()))
+            for (std::string const& c : StoryClues(ClueScope(t)))
+                t.clues.insert(c);                   // what any of you already learned from them
+        bool questBack = false;                  // settled - but they've a quest to talk about (tools/quests.py talk())
+        if (done.count(c->GetSpawnId()) && r.questNode)
+            if (auto qn = sNodes.find(r.questNode); qn != sNodes.end())
+                for (DialogueOption const& o : qn->second.options)
+                    if (o.nextOk != 0 && Visible(p, t, o))
+                    {
+                        questBack = true;
+                        t.node = r.questNode;
+                        break;
+                    }
+        if (done.count(c->GetSpawnId()) && !questBack)
         {
+            sTalks.erase(p->GetGUID());
             c->HandleEmoteCommand(EMOTE_ONESHOT_TALK);
             Log(p, Acore::StringFormat("|cffffd100{}:|r {}", c->GetName(), r.after));
             if (!r.games.empty())
@@ -1506,19 +1657,8 @@ namespace Dnd
                 p->GetSession()->SendListInventory(c->GetGUID());
             return true;
         }
-        Talk& t = sTalks[p->GetGUID()];
-        t = Talk();
-        t.townSpawn = c->GetSpawnId();
-        t.townRole = role;
-        t.node = r.nodes[c->GetSpawnId() % r.nodes.size()];
-        t.speaker = c->GetGUID();
-        if (urand(0, 1))
+        if (urand(0, 1) && !questBack)
             t.rumor = StoryRumor(DndZoneOf(p));      // (half the time: what they've heard about what you did)
-        for (std::string const& f : TreatFlags(p))
-            t.clues.insert("found:" + f);
-        if (!Test::IsBot(p->GetGUID()))
-            for (std::string const& c : StoryClues(ClueScope(t)))
-                t.clues.insert(c);                   // what any of you already learned from them
         p->StopMoving();
         SetRooted(p, true);
         p->NearTeleportTo(p->GetPositionX(), p->GetPositionY(), p->GetPositionZ(), p->GetAngle(c));
@@ -1572,19 +1712,23 @@ namespace Dnd
         if (!won)
             return;
         speaker->HandleEmoteCommand(EMOTE_ONESHOT_BOW);
+        // the role's own gift, or one of the others it may give (so not every healer hands over the same draught)
+        TownRole::Gift g{ r.money, r.item, r.gift };
+        if (uint32 pick = urand(0, uint32(r.otherGifts.size())))
+            g = r.otherGifts[pick - 1];
         std::string reward;
-        if (r.money)
+        if (g.money)
         {
-            p->ModifyMoney(int32(r.money));
-            Log(p, "|cffffd100+" + Coins(r.money) + "|r");
-            reward = Coins(r.money);
+            p->ModifyMoney(int32(g.money));
+            Log(p, "|cffffd100+" + Coins(g.money) + "|r");
+            reward = Coins(g.money);
         }
-        if (r.item)
+        if (g.item)
         {
-            p->AddItem(r.item, 1);
-            if (ItemTemplate const* it = sObjectMgr->GetItemTemplate(r.item))
+            p->AddItem(g.item, 1);
+            if (ItemTemplate const* it = sObjectMgr->GetItemTemplate(g.item))
                 reward += (reward.empty() ? "" : "   |   ") + it->Name1;
         }
-        SendCard(p, "town", speaker->GetName(), r.gift, reward);
+        SendCard(p, "town", speaker->GetName(), g.text, reward);
     }
 }

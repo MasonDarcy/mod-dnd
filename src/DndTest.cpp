@@ -25,6 +25,7 @@
 #include "GameTime.h"
 #include "Item.h"
 #include "Log.h"
+#include "LootMgr.h"
 #include "Map.h"
 #include "MapMgr.h"
 #include "ObjectAccessor.h"
@@ -1599,7 +1600,41 @@ namespace
             Cast(s, SPELL_DISENGAGE, -1);
             ExpectCastOk(s);
             Expect(s, "disengaged", [](Ctx& c) { return BotC(c)->disengaged; });
-            Expect(s, "Disengage costs the Bonus Action", [](Ctx& c) { return BotC(c)->bonusUsed && !BotC(c)->actionUsed; });
+            Expect(s, "Disengage costs the Action (5e)", [](Ctx& c) { return BotC(c)->actionUsed && !BotC(c)->bonusUsed; });
+        });
+        add("common.an_attack_says_where_its_numbers_come_from", [=](Script& s)
+        {
+            // the roll card's mouseover (RW^ just before the RA^): a wizard with a greataxe isn't proficient - and it says
+            // so; a fighter's longsword: STR and proficiency +2
+            AddBot(s, wiz1);
+            Act(s, [](Ctx& c) { Equip(Bot(c), EQUIPMENT_SLOT_MAINHAND, 12282); });
+            AddMob(s, {});
+            StartFight(s);
+            Rig(s, { 15 }, 0);
+            Cast(s, SPELL_ATTACK);
+            ExpectSaw(s, "RW^STR ");
+            ExpectSaw(s, "not proficient with Greataxe +0");
+        });
+        add("common.a_proficient_attack_shows_its_proficiency", [=](Script& s)
+        {
+            AddBot(s, { FIGHTER, 1, "", { "style:Defense" } });
+            Act(s, [](Ctx& c) { Equip(Bot(c), EQUIPMENT_SLOT_MAINHAND, 2488); });
+            AddMob(s, {});
+            StartFight(s);
+            Rig(s, { 15 }, 0);
+            Cast(s, SPELL_ATTACK);
+            ExpectSaw(s, "Proficiency +2");
+            ExpectSaw(s, "RW^STR ");
+        });
+        add("rogue.cunning_disengage_is_still_a_bonus_action", [=](Script& s)
+        {
+            AddBot(s, { ROGUE, 2 });
+            AddMob(s, {});
+            StartFight(s);
+            Cast(s, SPELL_CUNNING_DISENGAGE, -1);
+            ExpectCastOk(s);
+            Expect(s, "disengaged", [](Ctx& c) { return BotC(c)->disengaged; });
+            Expect(s, "the Bonus Action, the Action kept", [](Ctx& c) { return BotC(c)->bonusUsed && !BotC(c)->actionUsed; });
         });
         add("common.jump", [=](Script& s)
         {
@@ -1616,6 +1651,23 @@ namespace
             }, 3.5, 0.6);
             Expect(s, "Jump costs the Bonus Action", [](Ctx& c) { return BotC(c)->bonusUsed && !BotC(c)->actionUsed; });
             ExpectEq(s, "a jump spends no movement", [](Ctx& c) { return BotC(c)->moved; }, 0.0, 0.3);
+        });
+        add("common.a_strong_jump_goes_far", [=](Script& s)
+        {
+            // Strength 16: 16 x 0.75 = 12 m. A leap to a spot 10 m off lands there (the spell's range used to stop
+            // every jump at 4 m, whatever the Strength)
+            AddBot(s, { FIGHTER, 1, "", { "style:Defense" } });
+            Act(s, [](Ctx& c) { GetSheet(Bot(c)).abil[STR] = 16; });
+            ExpectEq(s, "jump distance", [](Ctx& c) { return JumpDistance(Bot(c)); }, 12.0);
+            AddMob(s, { 0.f, 14.f });
+            StartFight(s);
+            CastAt(s, SPELL_JUMP, 10.f, 0.f);
+            ExpectCastOk(s);
+            ExpectEq(s, "landed 10 m from the take-off", [](Ctx& c)
+            {
+                Position from(c.v["fromx"], c.v["fromy"], 0.f);
+                return double(BotC(c)->lastPos.GetExactDist2d(&from));
+            }, 10.0, 0.6);
         });
         add("common.shove.success", [=](Script& s)
         {
@@ -2130,10 +2182,10 @@ namespace
         add("wizard.enhanced_leap", [=](Script& s)
         {
             AddBot(s, wiz1);
-            ExpectEq(s, "jump distance (STR 8: the 3 m minimum... max(3, 4))", [](Ctx& c) { return JumpDistance(Bot(c)); }, 4.0);
+            ExpectEq(s, "jump distance (STR 8: max(4.5, 8 x 0.75))", [](Ctx& c) { return JumpDistance(Bot(c)); }, 6.0);
             Cast(s, SPELL_ENHANCED_LEAP, -1);
             ExpectCastOk(s);
-            ExpectEq(s, "tripled", [](Ctx& c) { return JumpDistance(Bot(c)); }, 12.0);
+            ExpectEq(s, "tripled", [](Ctx& c) { return JumpDistance(Bot(c)); }, 18.0);
         });
         add("wizard.scorching_ray", [=](Script& s)
         {
@@ -2445,7 +2497,7 @@ namespace
         {
             AddBot(s, wiz4);
             Act(s, pick("feat^Athlete^STR"));
-            ExpectEq(s, "STR 9: jump max(3, 4.5) x 1.5", [](Ctx& c) { return JumpDistance(Bot(c)); }, 6.75);
+            ExpectEq(s, "STR 9: jump max(4.5, 6.75) x 1.5", [](Ctx& c) { return JumpDistance(Bot(c)); }, 10.125);
         });
         add("feat.durable", [=](Script& s)
         {
@@ -3230,6 +3282,103 @@ namespace
             ExpectEq(s, "AC without", [](Ctx& c) { return ArmorClass(Bot(c)); }, 12);
             Act(s, [](Ctx& c) { Equip(Bot(c), EQUIPMENT_SLOT_FINGER1, 1116); });
             ExpectEq(s, "AC with the ring", [](Ctx& c) { return ArmorClass(Bot(c)); }, 13);
+        });
+        add("party.difficulty_raises_hit_points_and_talk_dcs", [=](Script& s)
+        {
+            // the host's difficulty, 130% / 120%: a 300-hit-point creature (tuned for one) has 390; a DC 12 talk check is
+            // 14 (12 x 1.2 = 14.4), a DC 15 one 18, a DC 13 one 16 (15.6, rounded)
+            AddBot(s, wiz1);
+            Act(s, [](Ctx&) { SetTestDifficulty(130, 120); });
+            AddMob(s, {});
+            StartFight(s);
+            Act(s, [](Ctx& c)
+            {
+                CheckEq(c, Mob(c)->GetMaxHealth(), 390, "hit points 300 x 1.3");
+                CheckEq(c, TalkDc(12), 14, "DC 12 -> 14");
+                CheckEq(c, TalkDc(15), 18, "DC 15 -> 18");
+                CheckEq(c, TalkDc(13), 16, "DC 13 -> 16");
+                SetTestDifficulty(0, 0);
+                CheckEq(c, TalkDc(15), 15, "as written: 15");
+            });
+        });
+        add("party.the_hosts_setting_is_saved_and_used", [=](Script& s)
+        {
+            // .dnd party N: saved (characters.dnd_server_setting), read back at startup, over the config's - the test
+            // puts the host's own setting back
+            Act(s, [](Ctx& c)
+            {
+                int was = PartySetting();
+                SetTunedPartySize(0);                // (the self-test's own size off: the server's setting shows)
+                SetPartySetting(3);
+                CheckEq(c, TunedPartySize(), 3, "set: 3");
+                LoadPartySetting();
+                CheckEq(c, TunedPartySize(), 3, "saved, and read back");
+                SetPartySetting(was);
+                LoadPartySetting();
+                CheckEq(c, PartySetting(), was, "the host's setting put back");
+                SetTunedPartySize(1);
+            });
+        });
+        add("party.each_encounter_is_tuned_for_each_size", [=](Script& s)
+        {
+            // tools/balance.py, worked from its rules: a group's hit points x(1 + 0.5 a player beyond the first), a lone
+            // creature's x(1 + 0.75) and a legendary action a round per extra player; casters one more use of each
+            // spell for 3+; a zone boss's lair action for 3+, its call for 4; no reinforcements for one in a capital
+            Act(s, [](Ctx& c)
+            {
+                auto t = [](uint32 e, int n) { return GetPartyTuning(e, n); };
+                Check(c, t(16, 1) && t(16, 2) && t(13, 4) && t(11, 3), "the rows are there");
+                if (!t(16, 1) || !t(16, 2) || !t(13, 4) || !t(11, 3) || !t(11, 2))
+                    return;
+                CheckEq(c, t(16, 1)->hpPct, 100, "Vejrek's camp, alone: the stat blocks");
+                CheckEq(c, t(16, 2)->hpPct, 150, "for two: 150%");
+                CheckEq(c, t(13, 4)->hpPct, 325, "Old Icebeard (alone) for four: 325%");
+                CheckEq(c, t(13, 4)->legendary, 3, "and three legendary actions");
+                CheckEq(c, t(11, 3)->spellBonus, 1, "the seers for three: one more use of each spell");
+                CheckEq(c, t(11, 2)->spellBonus, 0, "for two: none");
+                std::vector<LairAction> const* camp = GetLair(16);
+                Check(c, camp && camp->size() == 2 && (*camp)[0].partyMin == 3 && (*camp)[1].partyMin == 4 &&
+                    (*camp)[1].kind == "call", "Vejrek's lair: an action for 3+, a call for 4");
+                bool soloCall = false;
+                if (std::vector<LairAction> const* queen = GetLair(222))
+                    for (LairAction const& a : *queen)
+                        soloCall |= a.kind == "call" && a.partyMin < 2;
+                Check(c, !soloCall, "the queen calls no guard for one");
+            });
+        });
+        add("progress.the_objectives_list_every_encounter", [=](Script& s)
+        {
+            // Dun Morogh's fifteen names don't fit one message: the list runs on in QC^ messages, and all of them arrive
+            BotOpt o{ FIGHTER, 2, "", { "style:Defense" } };
+            o.at = true;
+            o.map = 0;
+            o.x = -5603.0f;                      // Kharanos
+            o.y = -482.0f;
+            AddBot(s, o);
+            s.Wait(1500);
+            Act(s, [](Ctx& c)
+            {
+                Player* p = Bot(c);
+                ZoneDef const* z = GetZone(DndZoneOf(p));
+                Check(c, z && z->name == "Dun Morogh", "in Dun Morogh");
+                if (!z)
+                    return;
+                sMsgs.clear();
+                PushProgress(p);
+                std::size_t rows = 0;
+                for (std::string const& m : sMsgs)
+                {
+                    std::vector<std::string> f = Split(m, '^');
+                    if (f[0] == "Q")
+                        rows += f.size() > 4 ? f.size() - 4 : 0;
+                    else if (f[0] == "QC")
+                        rows += f.size() - 1;
+                    if (f[0] == "Q" || f[0] == "QC")
+                        Check(c, m.size() <= 240, "each message fits: " + m.substr(0, 20));
+                }
+                CheckEq(c, double(rows), double(z->encounters.size()), "a row for every encounter");
+                Check(c, Saw("^Frostmane Outriders|") && Saw("^The Honey Thief|"), "the last two too");
+            });
         });
         add("progress.an_under_level_zone_warns_but_lets_you_in", [=](Script& s)
         {
@@ -4245,7 +4394,7 @@ namespace
         {
             AddBot(s, wiz1);
             weather(s, WEATHER_GALE);
-            ExpectEq(s, "jump 4 x 1.5 with the wind", [](Ctx& c) { return JumpDistance(Bot(c)); }, 6.0);
+            ExpectEq(s, "jump 6 x 1.5 with the wind", [](Ctx& c) { return JumpDistance(Bot(c)); }, 9.0);
             AddMob(s, { 6.f, 0.f });
             StartFight(s);
             Rig(s, { 15, 15 }, 4);
@@ -5292,6 +5441,93 @@ namespace
                 CheckEq(c, double(distinct.size()), double(firstOf.size()), "and no two open with the same check");
             });
         });
+        add("town.the_badlands_camps_have_their_own_talk", [=](Script& s)
+        {
+            // the Badlands have no town, but their camps talk (villagers_badlands.py): the League's camp on the Uldaman
+            // road, each with a conversation of their own, matched by name - no two opening with the same check
+            BotOpt o{ FIGHTER, 1 };
+            o.at = true;
+            o.map = 0;
+            o.x = -6600.0f;
+            o.y = -3412.0f;
+            o.z = 0.f;
+            AddBot(s, o);
+            s.Wait(2000);
+            Act(s, [](Ctx& c)
+            {
+                Player* p = Bot(c);
+                std::map<std::string, std::string> firstOf;
+                int talked = 0, own = 0;
+                for (auto const& [spawn, k] : p->GetMap()->GetCreatureBySpawnIdStore())
+                {
+                    if (!k->IsInWorld() || k->GetExactDist2d(p) > 40.f || !IsTownsfolk(k))
+                        continue;
+                    ClearMsgs();
+                    if (!StartTownTalk(p, k) || !InDialogue(p))
+                        continue;
+                    ++talked;
+                    if (TownRoleName(k).find('#') != std::string::npos)
+                        ++own;
+                    std::vector<std::string> opts = MsgsBy(p, "DO^");
+                    if (!opts.empty())
+                        firstOf[k->GetName()] = opts.front();
+                    CloseDialogue(p, false);
+                }
+                std::set<std::string> distinct;
+                for (auto const& [who, first] : firstOf)
+                    distinct.insert(first);
+                Check(c, talked >= 2, Acore::StringFormat("the League camp's villagers talk ({})", talked));
+                CheckEq(c, double(own), double(talked), "every one of them has a talk of their own");
+                CheckEq(c, double(distinct.size()), double(firstOf.size()), "and no two open with the same check");
+            });
+        });
+        // the endgame capitals are cleared out whole, but the party's two contacts by each portal keeper talk
+        // (tools/endgame.py CONTACTS, villagers_capitals.py) - on Kalimdor too
+        struct CapitalAt { char const* test; uint32 map; float x, y, z; };
+        for (CapitalAt const& cap : { CapitalAt{ "town.the_undercity_contacts_talk", 0, 1789.0f, 129.0f, -63.76f },
+                                      CapitalAt{ "town.the_thunder_bluff_contacts_talk", 1, -1255.5f, 24.0f, 128.3f },
+                                      CapitalAt{ "town.the_orgrimmar_contacts_talk", 1, 1627.0f, -4376.0f, 12.2f } })
+            add(cap.test, [=](Script& s)
+            {
+                BotOpt o{ FIGHTER, 6 };
+                o.at = true;
+                o.map = cap.map;
+                o.x = cap.x;
+                o.y = cap.y;
+                o.z = cap.z;
+                AddBot(s, o);
+                s.Wait(2000);
+                Act(s, [](Ctx& c)
+                {
+                    Player* p = Bot(c);
+                    std::set<std::string> firsts;
+                    int talked = 0, own = 0;
+                    for (auto const& [spawn, k] : p->GetMap()->GetCreatureBySpawnIdStore())
+                    {
+                        if (!k->IsInWorld() || k->GetExactDist2d(p) > 30.f || !IsTownsfolk(k))
+                            continue;
+                        ClearMsgs();
+                        if (!StartTownTalk(p, k) || !InDialogue(p))
+                            continue;
+                        ++talked;
+                        if (TownRoleName(k).find('#') != std::string::npos)
+                            ++own;
+                        std::vector<std::string> opts = MsgsBy(p, "DO^");
+                        if (!opts.empty())
+                            firsts.insert(opts.front());
+                        CloseDialogue(p, false);
+                        // (placed by hand beside the keeper: standing on the floor, not in it or over it)
+                        float ground = k->GetMap()->GetHeight(k->GetPhaseMask(), k->GetPositionX(), k->GetPositionY(),
+                                                              k->GetPositionZ() + 2.f, true, 10.f);
+                        Check(c, std::fabs(ground - k->GetPositionZ()) < 1.5f,
+                              Acore::StringFormat("{} stands on the ground ({:.1f} vs {:.1f})", k->GetName(),
+                                                  k->GetPositionZ(), ground));
+                    }
+                    CheckEq(c, double(talked), 2.0, "the two contacts by the portal keeper talk");
+                    CheckEq(c, double(own), double(talked), "each with a talk of their own");
+                    CheckEq(c, double(firsts.size()), double(talked), "and no two open the same way");
+                });
+            });
         add("town.every_ironforge_villager_has_their_own_talk", [=](Script& s)
         {
             // Ironforge: everyone left in the city has a talk of their own (villagers_ironforge.py), its fourteen gate
@@ -5346,6 +5582,21 @@ namespace
                 Check(c, SawBy(p, "^(Open your vault.)"), "and offers the vault");
                 HandleClientMessage(p, "say^95");
                 Check(c, !InDialogue(p), "picking it closes the talk (and opens the bank)");
+            });
+        });
+        add("town.villagers_give_more_than_coin_and_potions", [=](Script& s)
+        {
+            // tools/townsfolk.py GIFT_POOLS: a healer may give a potion or a healing scroll; folk an apple, bread, a
+            // wishbone or coin; a named guard keeps the gift that's his own
+            Act(s, [](Ctx& c)
+            {
+                std::vector<uint32> healer = TownGiftItems("healer"), folk = TownGiftItems("folk");
+                Check(c, healer.size() == 3 && healer[0] == 118, "a healer: the potion, or one of two scrolls");
+                Check(c, std::find(healer.begin(), healer.end(), 955u) != healer.end(), "Cure Wounds among them");
+                Check(c, folk.size() == 4 && folk[0] == 0, "folk: coin, or one of three small things");
+                for (uint32 item : healer)
+                    Check(c, !item || sObjectMgr->GetItemTemplate(item), "each one is a real item");
+                CheckEq(c, double(TownGiftItems("guard:327").size()), 1, "a named guard: his own gift only");
             });
         });
         add("town.an_innkeeper_makes_their_inn_your_home", [=](Script& s)
@@ -7568,6 +7819,65 @@ namespace
             });
         });
 
+        // ============================================================ what the fallen leave (tools/loot.py)
+        add("loot.the_fallen_leave_their_things_on_the_body", [=](Script& s)
+        {
+            // a body with something on it: the winner may loot it (the loot window), it holds what the creature kept,
+            // and nothing goes straight into the bags
+            AddBot(s, wiz1);
+            AddMob(s, { 2.f, 0.f });
+            Act(s, [](Ctx& c)
+            {
+                Player* p = Bot(c);
+                Creature* m = Mob(c);
+                uint32 before = p->GetItemCount(118, false);
+                Unit::Kill(p, m);
+                Encounter e;
+                Combatant mc;
+                mc.guid = m->GetGUID();
+                mc.name = "the test creature";
+                mc.carrying = { 118 };
+                e.order.push_back(mc);
+                CreatureDrops(e, { p });
+                Check(c, m->HasDynamicFlag(UNIT_DYNFLAG_LOOTABLE), "the body can be looted");
+                Check(c, m->isTappedBy(p), "by the one who won");
+                bool potion = false;
+                for (LootItem const& li : m->loot.items)
+                    potion |= li.itemid == 118;
+                Check(c, potion, "the potion it kept is on it");
+                CheckEq(c, double(p->GetItemCount(118, false) - before), 0, "and not in the bags");
+                Check(c, Saw("right-click the body"), "and says so");
+            });
+        });
+        add("loot.drops_come_from_the_stat_block", [=](Script& s)
+        {
+            // tools/loot.py: a Frostmane outrider (XP 50) has a purse (70%: XP to 3 x XP copper) and, now and then, its
+            // spear (a glaive, 4%); a winter wolf leaves a trophy and never coin; Old Icebeard, a boss, always leaves one
+            // thing worth having
+            Act(s, [](Ctx& c)
+            {
+                CreatureStats const* troll = GetStats(1120);
+                CreatureStats const* wolf = GetStats(1131);
+                CreatureStats const* boss = GetStats(1271);
+                Check(c, troll && wolf && boss, "the stat blocks");
+                if (!troll || !wolf || !boss)
+                    return;
+                CheckEq(c, troll->coinChance, 70, "the outrider's purse: 70%");
+                CheckEq(c, troll->coinMin, 50, "50 copper at least");
+                CheckEq(c, troll->coinMax, 150, "150 at most");
+                bool spear = false;
+                for (CreatureDrop const& d : troll->drops)
+                    spear |= d.items.size() == 1 && d.items[0] == 15810 && std::fabs(d.chance - 4.f) < 0.01f;
+                Check(c, spear, "its spear: a glaive, 4%");
+                CheckEq(c, wolf->coinMax, 0, "a wolf has no purse");
+                Check(c, !wolf->drops.empty() && wolf->drops[0].chance == 60.f, "but a trophy, 60%");
+                bool sure = false;
+                for (CreatureDrop const& d : boss->drops)
+                    sure |= d.chance >= 100.f;
+                Check(c, sure, "the boss always leaves something");
+            });
+        });
+
         // ============================================================ the casting creatures (tools/casters.py)
         add("casters.dc_and_attack_from_the_stat_block", [=](Script& s)
         {
@@ -8807,6 +9117,8 @@ namespace
                         OnEncounterWon(p, *def);
                         Check(c, HasCleared(p, id), def->name + " is cleared");
                     }
+                    if (uint32 qx = QuestXp(z))
+                        p->GiveXP(qx, nullptr);          // and its quests' stages (tools/quests.py): together one level
                     Check(c, Saw(zone->name + " cleared"), zone->name + ": the zone-cleared banner");
                     if (endgame)
                     {
@@ -9028,6 +9340,9 @@ namespace
             s.Wait(1500);
             ExpectDrop(s, 7, 0, "4 + CHA 3 (Agonizing Blast)");
             Expect(s, "pushed 3 m further off", [](Ctx& c) { return Bot(c)->GetExactDist2d(Mob(c)) > 10.f; });
+            // it's driven back, not turned round: it lands still facing the warlock (a jump spline otherwise faces
+            // where it lands)
+            Expect(s, "still facing the warlock", [](Ctx& c) { return Mob(c)->HasInArc(float(M_PI) / 2.f, Bot(c)); });
         });
         add("warlock.beguiling_influence", [=](Script& s)
         {
@@ -9207,6 +9522,19 @@ namespace
             {
                 return Mob(c)->GetUInt32Value(UNIT_NPC_EMOTESTATE) != EMOTE_STATE_STUN && !InCombat(Mob(c));
             });
+        });
+        add("edge.weapons_are_put_away_when_the_fight_ends", [=](Script& s)
+        {
+            // 3.3.5 leaves a drawn weapon out after a fight until Z is pressed; the end of the fight sheathes it
+            AddBot(s, { BARB, 1 });
+            Act(s, [](Ctx& c) { Equip(Bot(c), EQUIPMENT_SLOT_MAINHAND, 35); });
+            AddMob(s, weak());
+            StartFight(s);
+            Act(s, [](Ctx& c) { Bot(c)->SetSheath(SHEATH_STATE_MELEE); });
+            Rig(s, { 15, 15 }, 4);
+            Cast(s, SPELL_ATTACK);
+            s.Until([](Ctx& c) { return !InCombat(Bot(c)); }, "the fight to be won", 6000);
+            ExpectEq(s, "sheathed", [](Ctx& c) { return int(Bot(c)->GetSheath()); }, int(SHEATH_STATE_UNARMED));
         });
         add("edge.rage_ends_with_the_fight", [=](Script& s)
         {
@@ -9600,6 +9928,114 @@ namespace
             });
         });
 
+        add("quests.stages_fire_in_order_once", [=](Script& s)
+        {
+            // a stage fires the first time its condition holds, once; its effects follow; the next waits on it - and on
+            // "two of the three things" (count:)
+            Act(s, [](Ctx& c)
+            {
+                StoryTestStage("test.a", "story:test_go", "test_done", 0, 0);
+                StoryTestStage("test.b", "stage:test.a,count:story:test_x|story:test_y|story:test_z>=2", "", 0, 0);
+                CheckStages(nullptr);
+                Check(c, !StoryValue("@stage:test.a"), "nothing yet");
+                StoryTestSet("story:test_x", 1);
+                StoryTestSet("story:test_y", 1);
+                CheckStages(nullptr);
+                Check(c, !StoryValue("@stage:test.b"), "the second waits on the first, though its own condition holds");
+                StoryTestSet("story:test_go", 1);
+                CheckStages(nullptr);
+                Check(c, StoryValue("@stage:test.a") == 1 && StoryValue("story:test_done") == 1, "the first fires: its effects");
+                Check(c, StoryValue("@stage:test.b") == 1, "and the second straight after it (two of three)");
+                StoryTestSet("story:test_done", 0);
+                CheckStages(nullptr);
+                Check(c, !StoryValue("story:test_done"), "a stage fires once: its effect isn't set again");
+                for (char const* k : { "story:test_go", "story:test_x", "story:test_y", "@stage:test.a", "@stage:test.b" })
+                    StoryTestSet(k, 0);
+                StoryTestClearQuests();
+            });
+        });
+        add("quests.an_item_handed_over_and_handed_in", [=](Script& s)
+        {
+            AddBot(s, wiz1);
+            Act(s, [](Ctx& c)
+            {
+                Player* p = Bot(c);
+                uint32 before = p->GetItemCount(118, false);
+                StoryApply("give:118x2", p);
+                CheckEq(c, double(p->GetItemCount(118, false) - before), 2, "given two");
+                Check(c, HasItemNeed(p, Acore::StringFormat("118x{}", before + 2)) && !HasItemNeed(p, Acore::StringFormat("118x{}", before + 3)),
+                    "has:118xN counts them");
+                StoryApply("take:118x2", p);
+                CheckEq(c, double(p->GetItemCount(118, false)), double(before), "and handed back in");
+            });
+        });
+        add("quests.a_place_is_reached_by_walking_into_it", [=](Script& s)
+        {
+            AddBot(s, wiz1);
+            Act(s, [](Ctx& c)
+            {
+                Player* p = Bot(c);
+                StoryTestPlace("test_spot", p->GetMapId(), p->GetPositionX() + 20.f, p->GetPositionY(), p->GetPositionZ(), 5.f, "");
+                UpdatePlaces(p, 1000);
+                Check(c, !StoryValue("@reached:test_spot"), "20 m off: not there");
+                p->Relocate(p->GetPositionX() + 18.f, p->GetPositionY(), p->GetPositionZ());
+                UpdatePlaces(p, 1000);
+                Check(c, StoryValue("@reached:test_spot") == 1, "walked in: reached");
+                StoryTestSet("@reached:test_spot", 0);
+                StoryTestClearQuests();
+            });
+        });
+        add("inspect.what_you_can_tell_follows_the_check", [=](Script& s)
+        {
+            // a humanoid worth no XP: DC 10. Every ability 3 (-4; History or Perception at best -2 with proficiency):
+            // 10 + that is 8 at most, at least DC - 5 - its armour and attacks, not its abilities. Every ability 20
+            // (+5): 15 or more, DC + 5 - its numbers too
+            AddBot(s, wiz1);
+            AddMob(s, { 3.f, 0.f });
+            Act(s, [](Ctx& c)
+            {
+                CreatureStats st;
+                CheckEq(c, (st.xp = 50, InspectDC(st)), 10, "DC 10 for the rank and file");
+                CheckEq(c, (st.xp = 300, InspectDC(st)), 12, "12");
+                CheckEq(c, (st.xp = 1000, InspectDC(st)), 14, "14");
+                CheckEq(c, (st.xp = 5000, InspectDC(st)), 16, "16 for the worst");
+                Player* p = Bot(c);
+                p->SetSelection(Mob(c)->GetGUID());
+                for (int a = 0; a < ABILITY_COUNT; ++a)
+                    GetSheet(p).abil[a] = 3;
+                ClearMsgs();
+                Inspect(p);
+                Check(c, Saw("IH^") && Saw("^1^"), "tier 1");
+                Check(c, Saw("IL^Looks^unhurt") && Saw("IL^Armour Class^10") && Saw("IL^Attacks^Test Claw"), "armour, attacks");
+                Check(c, !Saw("IL^Abilities") && !Saw("+4, 1"), "but not its abilities or numbers");
+                Check(c, Saw("would tell you more"), "and what would tell more");
+                for (int a = 0; a < ABILITY_COUNT; ++a)
+                    GetSheet(p).abil[a] = 20;
+                ClearMsgs();
+                Inspect(p);
+                Check(c, Saw("^3^") && Saw("IL^Abilities^") && Saw("Test Claw +4, 1 Bludgeoning") && Saw("IL^Weakest save"),
+                    "tier 3: everything, numbers too");
+                Check(c, Saw("IE"), "the list ends");
+            });
+        });
+        add("sheet.the_magic_worn_is_listed", [=](Script& s)
+        {
+            // the sheet's Magic Items (SG^ lines): an attuned item with what it does, a +1 weapon with its bonus spelled
+            // out (its tooltip calls it hit rating)
+            AddBot(s, { FIGHTER, 2 });
+            Act(s, [](Ctx& c)
+            {
+                Player* p = Bot(c);
+                StripGear(p);
+                Equip(p, EQUIPMENT_SLOT_HANDS, 3472);             // Forgeheart Gauntlets: +1d4 Fire on weapon hits
+                Equip(p, EQUIPMENT_SLOT_MAINHAND, 3103);          // Coldridge Hammer +1 (no effects of its own)
+                sMsgs.clear();
+                SendMagicGear(p);
+                Check(c, Saw("SG^a^Forgeheart Gauntlets^") && Saw("+1d4 Fire"), "the gauntlets: attuned, and what they do");
+                Check(c, Saw("SG^w^") && Saw("+1 to attack and damage"), "the sword's +1");
+                Check(c, !sMsgs.empty() && sMsgs.front() == "SG", "the list starts clean");
+            });
+        });
         add("endgame.three_magic_items_at_once", [=](Script& s)
         {
             // attunement: a fourth item with effects won't go on, and one worn anyway does nothing
@@ -9821,6 +10257,23 @@ namespace
                 Equip(p, EQUIPMENT_SLOT_HEAD, 3556);              // INT 17
                 CheckEq(c, intel, 8, "the fighter's INT is 8");
                 CheckEq(c, AbilityScore(p, INT), 17, "the circlet: 17");
+                {
+                    // the sheet shows the score that counts (it showed the 8 under the circlet), and says why
+                    sMsgs.clear();
+                    PushSheet(p);
+                    SendDetails(p);
+                    std::string sheet, det;
+                    for (std::string const& m : sMsgs)
+                    {
+                        if (m.rfind("S^", 0) == 0)
+                            sheet = m;
+                        if (m.rfind("SD^", 0) == 0)
+                            det = m;
+                    }
+                    std::vector<std::string> f = Split(sheet, '^');   // S, level, class, STR, DEX, CON, INT...
+                    Check(c, f.size() > 6 && f[6] == "17", "the sheet shows INT 17");
+                    Check(c, det.find("4:17:") != std::string::npos, "and names the item that sets it");
+                }
                 Equip(p, EQUIPMENT_SLOT_FEET, 2569);              // +1.5 m
                 CheckEq(c, Speed(p) - speed, 1.5, "boots: +1.5 m");
                 Equip(p, EQUIPMENT_SLOT_NECK, 5002);              // the warding amulet again (the third)
@@ -10470,6 +10923,54 @@ namespace
             }
             return -1;
         };
+        // a line's wound: what a talk did to them lands when the fight starts (Old Icebeard and the ice ledge, 3d10)
+        add("talk.a_wound_from_the_talk_lands_when_the_fight_starts", [=](Script& s)
+        {
+            WorldSetup(s, 13, 0.f, DWARF, 6);
+            Act(s, [](Ctx& c)
+            {
+                if (Skipped(c))
+                    return;
+                Player* a = Bot(c);
+                Creature* m = Mob(c, 0);
+                float dx = a->GetPositionX() - m->GetPositionX(), dy = a->GetPositionY() - m->GetPositionY();
+                float len = std::max(0.1f, std::sqrt(dx * dx + dy * dy));
+                MoveBotTo(a, m->GetPositionX() + dx / len * 8.f, m->GetPositionY() + dy / len * 8.f);
+                GetSheet(a).tempHp = 100000;
+                ClearMsgs();
+                Check(c, StartDialogue(a, m, true), "the talk opens");
+                // the option on the panel whose text starts with `start`: its index, or -1
+                auto option = [a](char const* start)
+                {
+                    for (std::string const& msg : MsgsBy(a, "DO^"))
+                    {
+                        std::vector<std::string> f = Split(msg, '^');
+                        if (f.size() > 8 && f[8].rfind(start, 0) == 0)
+                            return std::atoi(f[1].c_str());
+                    }
+                    return -1;
+                };
+                auto choose = [a, &option, &c](char const* start)
+                {
+                    int idx = option(start);
+                    Check(c, idx >= 0, std::string("an option: ") + start);
+                    ClearMsgs();
+                    if (idx >= 0)
+                        DialogueChoose(a, uint32(idx));
+                };
+                choose("Look around the cave");
+                choose("Hm.");
+                sDice.assign({ 20 });                        // the ledge comes down (Athletics: a natural 20)
+                choose("Bring the ice ledge down");
+                sDice.clear();
+                sDice.assign({ 5, 5, 5 });                   // the wound: 3d10, rigged to 15
+                choose("Finish it!");
+                sDice.clear();
+                Check(c, InCombat(a), "the fight starts");
+                CheckEq(c, float(m->GetMaxHealth() - m->GetHealth()), 15.f, "Old Icebeard starts it 15 down");
+                Check(c, Saw("starts the fight hurt"), "and the log says so");
+            });
+        });
         add("multi.onlookers_see_the_conversation", [=](Script& s)
         {
             talkWithOnlooker(s, 3.f);
@@ -10788,6 +11289,26 @@ namespace
             });
             lairDone(s);
         });
+        add("party.a_lair_action_for_a_bigger_party_stays_quiet", [=](Script& s)
+        {
+            // tuned for one: of a lair's two actions, the one meant for three or more never comes
+            LairAction bigOne, smallOne;
+            bigOne.kind = smallOne.kind = "burst";
+            bigOne.name = "Test Big";
+            smallOne.name = "Test Small";
+            bigOne.dice = smallOne.dice = Dice::Parse("1d4");
+            bigOne.dc = smallOne.dc = 10;
+            bigOne.partyMin = 3;
+            lairFight(s, { bigOne, smallOne });
+            Act(s, [](Ctx& c)
+            {
+                if (Skipped(c))
+                    return;
+                Check(c, Saw("[Lair] Test Small"), "the small party's action");
+                Check(c, !Saw("Test Big"), "not the big party's");
+            });
+            lairDone(s);
+        });
         add("endgame.a_lair_grip_holds_until_the_next_round", [=](Script& s)
         {
             LairAction a;
@@ -11016,6 +11537,7 @@ namespace
     void FinishTest(std::string const& abortReason = "")
     {
         SetTunedPartySize(1);                    // (a test that tuned for more is put back)
+        SetTestDifficulty(0, 0);                 // (and one that made it harder: as written again)
         TestDef const& t = sTests[sTestIdx];
         if (!abortReason.empty())
             sCtx.fails.push_back(abortReason);

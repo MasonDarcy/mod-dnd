@@ -260,6 +260,7 @@ namespace Dnd
                 data->mapid, e->name.substr(0, 60)));
         }
         Send(p, "ME");
+        // the list runs on in "QC^name|cleared^..." when it won't fit one message (Dun Morogh's fifteen don't)
         auto [done, total] = Count(p, *z);
         std::string msg = Acore::StringFormat("Q^{}^{}^{}", z->name, done, total);
         for (uint32 id : z->encounters)
@@ -267,7 +268,10 @@ namespace Dnd
             {
                 std::string part = Acore::StringFormat("^{}|{}", e->name, HasCleared(p, id) ? 1 : 0);
                 if (msg.size() + part.size() > 240)
-                    break;
+                {
+                    Send(p, msg);
+                    msg = "QC";
+                }
                 msg += part;
             }
         Send(p, msg);

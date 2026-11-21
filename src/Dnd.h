@@ -349,6 +349,13 @@ namespace Dnd
         uint8 uses = 0;                      // a fight (0: at will)
     };
 
+    struct CreatureDrop
+    {
+        float chance = 0.f;                  // percent
+        std::vector<uint32> items;           // one of these, equally likely
+        uint32 minCount = 1, maxCount = 1;
+    };
+
     struct CreatureStats
     {
         uint32 entry = 0;
@@ -362,6 +369,9 @@ namespace Dnd
         Dice venom;
         std::vector<CreatureSpell> spells;   // what it casts (tools/casters.py): DC and attack from its best mental ability
         std::vector<std::pair<uint32, uint8>> carries;   // items it may have on it, with the chance (tools/carried.py)
+        std::vector<CreatureDrop> drops;     // what it leaves on its body to loot (tools/loot.py)
+        float coinChance = 0.f;              // and coin: at this chance, coinMin - coinMax copper
+        uint32 coinMin = 0, coinMax = 0;
     };
 
     CreatureStats const* GetStats(uint32 entry);
@@ -482,6 +492,7 @@ namespace Dnd
     void LoadTownsfolk();
     bool IsTownsfolk(Creature* c);
     std::string TownRoleName(Creature* c);           // the villager's role ("guard", "folk"...), "" if none
+    std::vector<uint32> TownGiftItems(std::string const& role);   // the items a role may give (its own first; 0: coin only)
     bool StartTownTalk(Player* p, Creature* c);
     void LoadTownProgress(Player* p);
     void ResetTownsfolk(Player* p);
@@ -537,6 +548,12 @@ namespace Dnd
     void PushSheet(Player* p);
     void SendSaves(Player* p);                // SV^...: saving throws for the sheet and character screen
     void SendDetails(Player* p);              // DndDialogue.cpp: SX^ skills, SD^ initiative, passives, resistances
+    void SendMagicGear(Player* p);            // DndDialogue.cpp: SG^ the magic worn (attuned or not), +N weapons, an elixir
+    // DndRules.cpp: what the player can tell about the creature they target (IH^ / IL^ / IE): a passive Perception or
+    // lore score against InspectDC decides how much (tier 0-3)
+    void Inspect(Player* p);
+    int InspectDC(CreatureStats const& st);
+    int InspectTier(Player* p, Creature* c, std::string* how);
     int InitiativeBonus(Player* p);           // DndCombat.cpp: DEX, Alert, gear, Jack of All Trades
     void HandleClientMessage(Player* p, std::string const& msg);
     void HandleBuild(Player* p, std::string const& args);   // the character creation screen's choices
@@ -611,6 +628,7 @@ namespace Dnd
         ObjectGuid burningBy;                // on fire (Alchemist's Fire, an Arrow of Fire): 1d4 at its turn start, DC 10 DEX puts it out
         uint8 corroded = 0;                  // acid: -2 AC; turn starts until it wears off
         uint8 legendary = 0, legendaryMax = 0;   // (a lone creature against a party) legendary actions left / a round
+        uint8 castBonus = 0;                 // (a creature) extra uses of each of its spells, for a bigger party
         bool lairHeld = false;               // held by a lair action's grip until the next round's top
         // the third batch of spells
         ObjectGuid sliverBy;                 // Mind Sliver: -1d4 on its next save (gone at the caster's next turn)
@@ -736,8 +754,33 @@ namespace Dnd
     // creature (a copy of a group's rank and file, or a lone creature's underlings), three at most; a lone creature
     // without underlings takes that many legendary actions a round instead. Hit points rise too:
     float PartyHpScale(int players, bool legendary);   // a group 1, 1.5, 2, 2.5; a loner 1, 1.75, 2.5, 3.25
-    int TunedPartySize();                    // the party every fight is tuned for (Dnd.PartySize, 2)
+    int TunedPartySize();                    // the party every fight is tuned for (.dnd party, else Dnd.PartySize)
     void SetTunedPartySize(int players);     // (the self-test's: 0 = back to the setting)
+    // the host's choice (.dnd party N, tools/hostctl.py): saved in characters.dnd_server_setting, over the config's
+    // the quests (tools/quests.py -> world.dnd_story_stage / dnd_story_place; DndStory.cpp): a stage fires once, the first
+    // time its condition holds - its effects, its items to whoever did it, its XP to every character (a ledger: once each)
+    void CheckStages(Player* by);
+    void CreditStages(Player* p);
+    void ForgetStagesPaid(ObjectGuid guid);   // (logging out)
+    uint32 QuestXp(uint32 zone);              // the XP a zone's quest stages pay (with its encounters': one level)
+    void UpdatePlaces(Player* p, uint32 diff);    // "reached:<place>": walking into one of the story's places
+    bool HasItemNeed(Player* p, std::string const& spec);   // "118" / "118x3": carries it (bank not counted)
+    void SetPartySetting(int players);       // 0: cleared, back to the config's
+    // the host's difficulty (characters.dnd_server_setting 'hp_pct', 'talk_dc_pct'; .dnd difficulty): creatures' hit
+    // points and an encounter's talk-check DCs, in percent of what's written (100 as written). A self-test: 100
+    int DifficultyHpPct();
+    int DifficultyDcPct();
+    int TalkDc(int dc);                      // a talk check's DC as the host's difficulty has it
+    void SetDifficulty(int hpPct, int dcPct);
+    void SetTestDifficulty(int hpPct, int dcPct);   // (the self-test's own: 0 = as written)
+    int PartySetting();                      // (0: none)
+    void LoadPartySetting();
+    // what each encounter becomes for each party size (tools/balance.py -> world.dnd_party_tuning): its hit points (in
+    // percent of the stat blocks'), a lone creature's legendary actions, extra uses of each casting creature's spells.
+    // None for an encounter: the formula (PartyHpScale, PartyHelp)
+    struct PartyTuning { uint16 hpPct = 100; uint8 legendary = 0; uint8 spellBonus = 0; };
+    PartyTuning const* GetPartyTuning(uint32 encounterId, int players);
+    void LoadPartyTuning();
     int PartyHelp(int players);              // a loner's legendary actions: 0, 1, 2, 3
     constexpr uint32 TALKER_FACTION = 7;     // neutral to everyone
     bool JoinFightAt(Player* p, Position const& pos, float radius);
@@ -787,6 +830,7 @@ namespace Dnd
     bool ItemSkillAdvantage(Player* p, std::string const& skill);
     bool ItemResists(Player* p, DmgType t);
     int ItemScore(Player* p, Ability a);             // the highest score an item sets the ability to (0: none)
+    std::string ItemScoreSource(Player* p, Ability a);   // the item that sets it ("": none)
     float ItemSpeed(Player* p);
     int ItemInitiative(Player* p);
     int ItemTempHp(Player* p);                       // temporary HP when a fight starts
@@ -1053,6 +1097,9 @@ namespace Dnd
     std::vector<std::string> StoryClues(std::string const& scope);
     void StoryTestSet(std::string const& key, int value);   // the self-test's: a flag straight into the state
     void StoryTestCheckMilestones();                         // the self-test's: run the milestone check now
+    void StoryTestStage(std::string const& id, std::string const& cond, std::string const& effects, uint32 xp, uint32 item);
+    void StoryTestPlace(std::string const& id, uint32 map, float x, float y, float z, float radius, std::string const& cond);
+    void StoryTestClearQuests();                             // (the self-test's stages and places, ids "test...", gone)
     uint32 DndZoneOf(Player* p);                         // DndProgress.cpp: the zone (dnd_zone id) the player is in
     void AoePreview(Player* p, std::string const& spellName);   // hovering an area spell: who it would catch ("" clears)
     void ForgetAoePreview(ObjectGuid g);                     // DndCombat.cpp: before the first turn, this player goes first (the jig)                // DndCombat.cpp: the fight just ends - no wipe, no grace (the spell jig)
@@ -1084,6 +1131,7 @@ namespace Dnd
         uint32 entry = 0;                    // call: who comes
         uint8 most = 2;                      // call: at most this many at once
         std::string stop;                    // "cleared:<encounter id>" / "found:<treat flag>": off if anyone in the fight has it
+        uint8 partyMin = 1;                  // only when fights are tuned for this many players or more (tools/balance.py)
     };
     void LoadEndgame();
     std::vector<LairAction> const* GetLair(uint32 encounterId);

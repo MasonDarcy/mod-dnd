@@ -11,9 +11,11 @@
 #include "Item.h"
 #include "Log.h"
 #include "ObjectAccessor.h"
+#include "ObjectMgr.h"
 #include "Player.h"
 #include "Random.h"
 #include "SpellInfo.h"
+#include "SpellMgr.h"
 #include "StringFormat.h"
 #include "Tokenize.h"
 #include "WorldPacket.h"
@@ -344,7 +346,7 @@ namespace Dnd
 
     float JumpDistance(Player* p)
     {
-        float d = std::max(3.f, GetSheet(p).abil[STR] / 2.f);
+        float d = std::max(4.5f, GetSheet(p).abil[STR] * 0.75f);   // (Strength / 2 felt short for a strong character)
         if (p->HasAura(SPELL_ENHANCED_LEAP))
             d *= 3.f;
         if (HasFeat(p, "Athlete"))
@@ -494,7 +496,7 @@ namespace Dnd
         sStats.clear();
         if (QueryResult r = WorldDatabase.Query("SELECT entry, ac, hp, speed, str, dex, con, intel, wis, cha, "
             "melee_name, melee_bonus, melee_dice, melee_type, ranged_name, ranged_bonus, ranged_dice, ranged_type, ranged_range, "
-            "xp, resist, immune, vuln, venom, spells, carries FROM dnd_creature"))
+            "xp, resist, immune, vuln, venom, spells, carries, drops FROM dnd_creature"))
         {
             do
             {
@@ -552,6 +554,39 @@ namespace Dnd
                     s.carries.emplace_back(uint32(std::atoi(one.substr(0, colon).c_str())),
                         uint8(std::clamp(std::atoi(one.substr(colon + 1).c_str()), 0, 100)));
                 }
+                // "c:70:50-150,15:4540/117/414,8:2514/2517:1-2": coin at a chance, then items - one of several, at a chance,
+                // a count from a range
+                auto range = [](std::string_view r, uint32& lo, uint32& hi)
+                {
+                    std::string one(r);
+                    size_t dash = one.find('-');
+                    lo = uint32(std::atoi(one.c_str()));
+                    hi = dash == std::string::npos ? lo : uint32(std::atoi(one.c_str() + dash + 1));
+                };
+                std::string dropList = f[26].Get<std::string>();
+                for (std::string_view v : Acore::Tokenize(dropList, ',', false))
+                {
+                    std::vector<std::string_view> part = Acore::Tokenize(v, ':', false);
+                    if (part.size() == 3 && part[0] == "c")
+                    {
+                        s.coinChance = float(std::atof(std::string(part[1]).c_str()));
+                        range(part[2], s.coinMin, s.coinMax);
+                        continue;
+                    }
+                    if (part.size() < 2)
+                        continue;
+                    CreatureDrop d;
+                    d.chance = float(std::atof(std::string(part[0]).c_str()));
+                    for (std::string_view id : Acore::Tokenize(part[1], '/', false))
+                        if (uint32 item = uint32(std::atoi(std::string(id).c_str())); item && sObjectMgr->GetItemTemplate(item))
+                            d.items.push_back(item);
+                        else
+                            LOG_ERROR("module", "mod-dnd: creature {} drops item {}, which doesn't exist", s.entry, id);
+                    if (part.size() > 2)
+                        range(part[2], d.minCount, d.maxCount);
+                    if (!d.items.empty() && d.maxCount >= d.minCount && d.minCount > 0)
+                        s.drops.push_back(d);
+                }
                 sStats[s.entry] = s;
             } while (r->NextRow());
         }
@@ -602,6 +637,8 @@ namespace Dnd
         LoadItemEffects();
         LoadTownsfolk();
         LoadEndgame();
+        LoadPartyTuning();
+        LoadPartySetting();
         LOG_INFO("module", "mod-dnd: {} stat blocks, {} encounters, {} encounter spawns", sStats.size(), sEncounters.size(),
             sSpawnToEncounter.size());
     }
@@ -725,6 +762,22 @@ namespace Dnd
                 best = std::max(best, n);
         });
         return best;
+    }
+
+    std::string ItemScoreSource(Player* p, Ability a)
+    {
+        int best = 0;
+        std::string from;
+        EachItemEffect(p, "set_abil", [&](std::string const& v, ItemTemplate const* t)
+        {
+            auto [name, n] = NameAndNumber(v);
+            if (AbilityByName(name) == int(a) && n > best)
+            {
+                best = n;
+                from = t->Name1;
+            }
+        });
+        return from;
     }
 
     float ItemSpeed(Player* p)
@@ -1433,8 +1486,8 @@ namespace Dnd
                 add(IsSubclass(p, "Fiend") ? "Dark One's Own Luck" : (IsSubclass(p, "Archfey") ? "Misty Escape" : "Entropic Ward"),
                     1 - s.patron6Used, 1);
         }
-        Send(p, Acore::StringFormat("S^{}^{}^{}^{}^{}^{}^{}^{}^{}^{}^{}^{}^{}^{}^{}^{}^{}{}", lvl, ClassName(p), s.abil[STR], s.abil[DEX],
-            s.abil[CON], s.abil[INT], s.abil[WIS], s.abil[CHA], ArmorClass(p), p->GetHealth(), p->GetMaxHealth(), s.tempHp, Prof(lvl),
+        Send(p, Acore::StringFormat("S^{}^{}^{}^{}^{}^{}^{}^{}^{}^{}^{}^{}^{}^{}^{}^{}^{}{}", lvl, ClassName(p), AbilityScore(p, STR),
+            AbilityScore(p, DEX), AbilityScore(p, CON), AbilityScore(p, INT), AbilityScore(p, WIS), AbilityScore(p, CHA), ArmorClass(p), p->GetHealth(), p->GetMaxHealth(), s.tempHp, Prof(lvl),
             SpellSaveDC(p), SpellAttackBonus(p), Speed(p), 2 - s.shortRestsUsed, slots) +
             Acore::StringFormat("^{}^{}^{}^{}", s.wardHp, s.subclass, [&] { std::string r; for (auto const& k : s.picks)
                 r += (r.empty() ? "" : ",") + k; return r; }(), res));
@@ -1471,5 +1524,170 @@ namespace Dnd
         }
         Send(p, "SV" + bonuses + "^" + prof + "^" + adv);
         SendDetails(p);
+    }
+
+    // ------------------------------------------------------------------ inspecting a creature
+    // What a character can tell about the creature they have targeted (the addon's eye button, /bg3 inspect; free, in a
+    // fight or out). A passive check: 10 + the better of Perception and the lore that knows its kind (Nature for beasts,
+    // Arcana for elementals, dragons, fiends and constructs, Religion for the undead, History for people and giants),
+    // against a DC from how dangerous it is - 10 for the rank and file, 12, 14, 16 for the worst. Below DC - 5: what it
+    // is and how hurt; from DC - 5 its armour, hit points, speed and attacks; from the DC its abilities and what harms
+    // it; from DC + 5 its numbers - attack bonuses, damage, spells, legendary actions, its weakest save.
+    //   IH^<name>^<kind>^<tier 0-3>^<how: "Nature +5: 15 vs DC 12">^<what would tell more, or "">
+    //   IL^<label>^<text>   ...   IE
+    static char const* KindName(uint32 type)
+    {
+        switch (type)
+        {
+            case CREATURE_TYPE_BEAST: return "Beast";
+            case CREATURE_TYPE_DRAGONKIN: return "Dragon";
+            case CREATURE_TYPE_DEMON: return "Fiend";
+            case CREATURE_TYPE_ELEMENTAL: return "Elemental";
+            case CREATURE_TYPE_GIANT: return "Giant";
+            case CREATURE_TYPE_UNDEAD: return "Undead";
+            case CREATURE_TYPE_HUMANOID: return "Humanoid";
+            case CREATURE_TYPE_CRITTER: return "Critter";
+            case CREATURE_TYPE_MECHANICAL: return "Construct";
+            default: return "Creature";
+        }
+    }
+
+    static char const* LoreFor(uint32 type)
+    {
+        switch (type)
+        {
+            case CREATURE_TYPE_BEAST:
+            case CREATURE_TYPE_CRITTER:
+                return "Nature";
+            case CREATURE_TYPE_UNDEAD:
+                return "Religion";
+            case CREATURE_TYPE_HUMANOID:
+            case CREATURE_TYPE_GIANT:
+                return "History";
+            default:
+                return "Arcana";
+        }
+    }
+
+    int InspectDC(CreatureStats const& st) { return st.xp < 100 ? 10 : st.xp < 450 ? 12 : st.xp < 1800 ? 14 : 16; }
+
+    int InspectTier(Player* p, Creature* c, std::string* how)
+    {
+        CreatureStats const& st = StatsOrDefault(c);
+        char const* lore = LoreFor(c->GetCreatureType());
+        int per = SkillBonusByName(p, "Perception"), know = SkillBonusByName(p, lore);
+        int bonus = std::max(per, know);
+        int score = 10 + bonus, dc = InspectDC(st);
+        if (how)
+            *how = Acore::StringFormat("{} {:+d}: {} vs DC {}", know >= per ? lore : "Perception", bonus, score, dc);
+        return score >= dc + 5 ? 3 : score >= dc ? 2 : score >= dc - 5 ? 1 : 0;
+    }
+
+    void Inspect(Player* p)
+    {
+        Unit* u = p->GetSelectedUnit();
+        Creature* c = u ? u->ToCreature() : nullptr;
+        if (!c || !GetStats(c->GetEntry()))
+        {
+            Error(p, "Target a creature to inspect it.");
+            return;
+        }
+        if (!c->IsAlive())
+        {
+            Error(p, "It's dead.");
+            return;
+        }
+        if (p->GetExactDist(c) > 40.f || !p->IsWithinLOSInMap(c))
+        {
+            Error(p, "Too far away to make out.");
+            return;
+        }
+        CreatureStats const& st = StatsOrDefault(c);
+        std::string how;
+        int tier = InspectTier(p, c, &how);
+        int dc = InspectDC(st);
+        int next = tier == 0 ? dc - 5 : tier == 1 ? dc : tier == 2 ? dc + 5 : 0;
+        auto clean = [](std::string s)
+        {
+            for (char& ch : s)
+                if (ch == '^')
+                    ch = ' ';
+            return s;
+        };
+        Send(p, Acore::StringFormat("IH^{}^{}^{}^{}^{}", clean(c->GetName()), KindName(c->GetCreatureType()), tier, how,
+            next ? Acore::StringFormat("a score of {} would tell you more", next) : std::string()));
+        auto line = [&](std::string const& label, std::string const& text)
+        {
+            Send(p, Acore::StringFormat("IL^{}^{}", label, clean(text).substr(0, 220)));
+        };
+        uint32 hp = c->GetHealth(), max = std::max<uint32>(1, c->GetMaxHealth());
+        float pct = 100.f * hp / max;
+        line("Looks", pct >= 99.f ? "unhurt" : pct > 50.f ? "hurt" : pct > 20.f ? "bloodied" : "barely standing");
+        auto numbers = [](Attack const& a) { return Acore::StringFormat(" {:+d}, {} {}", a.bonus, a.dice.Str(), DmgTypeNames[a.type]); };
+        if (tier >= 1)
+        {
+            line("Armour Class", std::to_string(st.ac));
+            line("Hit Points", Acore::StringFormat("{} / {}", hp, max));
+            line("Speed", Acore::StringFormat("{:.1f} m", st.speed));
+            std::string attacks;
+            if (st.melee.valid())
+                attacks = st.melee.name + (tier >= 3 ? numbers(st.melee) : std::string());
+            if (st.ranged.valid() && !st.ranged.name.empty())
+                attacks += (attacks.empty() ? "" : ";  ") + st.ranged.name + Acore::StringFormat(" ({:.0f} m)", st.ranged.range) +
+                    (tier >= 3 ? numbers(st.ranged) : std::string());
+            line("Attacks", attacks.empty() ? "none it would use" : attacks);
+        }
+        if (tier >= 2)
+        {
+            static char const* const abil[] = { "STR", "DEX", "CON", "INT", "WIS", "CHA" };
+            std::string scores;
+            for (int a = 0; a < ABILITY_COUNT; ++a)
+                scores += Acore::StringFormat("{}{} {} ({:+d})", a ? "  " : "", abil[a], st.abil[a], Mod(st.abil[a]));
+            line("Abilities", scores);
+            auto types = [](uint32 mask)
+            {
+                std::string out;
+                for (int t = 0; t < DMG_TYPE_COUNT; ++t)
+                    if (mask & (1u << t))
+                        out += (out.empty() ? "" : ", ") + std::string(DmgTypeNames[t]);
+                return out;
+            };
+            line("Resists", st.resist ? types(st.resist) + " (half damage)" : "nothing");
+            if (st.immune)
+                line("Immune", types(st.immune));
+            if (st.vuln)
+                line("Vulnerable", types(st.vuln) + " (double damage)");
+            if (st.venomDc)
+                line("Venom", Acore::StringFormat("its bite carries poison (CON save DC {}{})", st.venomDc,
+                    tier >= 3 ? ", " + st.venom.Str() : std::string()));
+        }
+        if (tier >= 3)
+        {
+            Combatant const* me = CombatantOf(c->GetGUID());
+            std::string spells;
+            for (std::size_t i = 0; i < st.spells.size(); ++i)
+                if (SpellInfo const* si = sSpellMgr->GetSpellInfo(st.spells[i].id))
+                {
+                    std::string uses = "at will";
+                    if (st.spells[i].uses)
+                    {
+                        int total = st.spells[i].uses + (me ? me->castBonus : 0);
+                        int left = total - (me && i < me->castUsed.size() ? me->castUsed[i] : 0);
+                        uses = Acore::StringFormat("{} of {} left", std::max(0, left), total);
+                    }
+                    spells += (spells.empty() ? "" : ";  ") + std::string(si->SpellName[0]) + " (" + uses + ")";
+                }
+            if (!spells.empty())
+                line("Spells", spells);
+            if (me && me->legendaryMax)
+                line("Legendary", Acore::StringFormat("{} action{} a round", me->legendaryMax, me->legendaryMax == 1 ? "" : "s"));
+            int weakest = DEX;
+            for (int a : { CON, WIS, INT, CHA, STR })
+                if (st.abil[a] < st.abil[weakest])
+                    weakest = a;
+            static char const* const longName[] = { "Strength", "Dexterity", "Constitution", "Intelligence", "Wisdom", "Charisma" };
+            line("Weakest save", Acore::StringFormat("{} ({:+d})", longName[weakest], Mod(st.abil[weakest])));
+        }
+        Send(p, "IE");
     }
 }

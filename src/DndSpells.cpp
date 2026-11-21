@@ -16,6 +16,8 @@
 #include "MotionMaster.h"
 #include "ObjectAccessor.h"
 #include "ObjectMgr.h"
+#include "LootMgr.h"
+#include "Containers.h"
 #include "Player.h"
 #include "ScriptMgr.h"
 #include "SpellAuras.h"
@@ -35,7 +37,7 @@ namespace Dnd
         { SPELL_END_TURN,         COST_NONE,    -1,   true,       false },
         { SPELL_ATTACK,           COST_ACTION,  -1,   false,      false },
         { SPELL_DASH,             COST_ACTION,  -1,   true,       false },
-        { SPELL_DISENGAGE,        COST_BONUS,   -1,   true,       false },
+        { SPELL_DISENGAGE,        COST_ACTION,  -1,   true,       false },      // (a Bonus Action is Cunning Action's)
         { SPELL_JUMP,             COST_BONUS,   -1,   false,      false },
         { SPELL_SHOVE,            COST_BONUS,   -1,   false,      false },
         { SPELL_HELP,             COST_ACTION,  -1,   false,      false },
@@ -586,6 +588,14 @@ namespace Dnd
     static int sCritMin = 20;                // Improved Critical lowers it for one weapon attack
     static bool sSneakReady = false;         // this weapon attack may carry Sneak Attack (finesse / ranged, once a turn)
     static int sLastAdv = 0;                 // the last attack roll's advantage (Sneak Attack wants it)
+    // where the next attack's numbers come from ("STR +3, Proficiency +2"): its builder writes them, AttackRoll sends them
+    // as RW^<to hit>^<damage> just before the roll (the roll card shows them on a mouseover) and clears them
+    static std::string sHitWhy, sDmgWhy;
+    static void Why(std::string& s, std::string const& what, int n)
+    {
+        s += (s.empty() ? "" : ", ") + Acore::StringFormat("{} {:+d}", what, n);
+    }
+    static void WhyNote(std::string& s, std::string const& what) { s += (s.empty() ? "" : ", ") + what; }
     static uint32 sCurSpell = 0;             // the spell whose hit is resolving (metamagic on its saves)
     static int sCreatureScrollDc = 0;        // a creature reading a scroll: the scroll's DC, not its own
     static void VenomRider(Unit* attacker, Unit* target);
@@ -594,6 +604,21 @@ namespace Dnd
     static bool AttackRoll(Unit* attacker, Unit* target, std::string const& what, int bonus, Dice dice, DmgType type,
         SpellInfo const* spell, bool melee, bool showMelee, int* dealt = nullptr, bool defer = false)
     {
+        std::string hitWhy = sHitWhy, dmgWhy = sDmgWhy;     // (taken now: whatever happens, the next attack starts clean)
+        sHitWhy.clear();
+        sDmgWhy.clear();
+        if (hitWhy.empty())
+        {
+            Player* ap = attacker->ToPlayer();
+            int prof = ap ? Prof(Level(ap)) : 0;
+            if (ap && spell && IsSpellAction(spell->Id) && bonus == prof + CastingMod(ap))
+            {
+                Why(hitWhy, "Proficiency", prof);   // a spell attack
+                Why(hitWhy, "spellcasting ability", CastingMod(ap));
+            }
+            else
+                Why(hitWhy, ap ? "attack bonus" : "its attack bonus", bonus);
+        }
         // an attack from under Sanctuary ends it
         if (attacker->IsPlayer() && !target->IsPlayer())
             if (Combatant* sc = CombatantOf(attacker->GetGUID()); sc && !sc->sanctuaryBy.IsEmpty())
@@ -658,6 +683,7 @@ namespace Dnd
             {
                 bonus -= wp;                     // snow and rain spoil the aim
                 why += Acore::StringFormat(" {}: -{};", WeatherName(WeatherAt(attacker)), wp);
+                Why(hitWhy, WeatherName(WeatherAt(attacker)), -wp);
             }
         D20Result r = RollD20(bonus, adv);
         sLastAdv = adv;
@@ -666,6 +692,7 @@ namespace Dnd
             int bn = D(4);                       // Bane
             r.total -= bn;
             r.text += Acore::StringFormat(" - {} (Bane) = {}", bn, r.total);
+            Why(hitWhy, "Bane (d4)", -bn);
         }
         if (Player* sp = attacker->ToPlayer(); sp && IsSneaking(sp))
             MarkSneakStruck(sp);                 // the strike gives you away - the fight starts around it
@@ -693,6 +720,7 @@ namespace Dnd
             int bi = SpendInspiration(pc, "the attack");
             r.total += bi;
             r.text += Acore::StringFormat(" + {} (Bardic Inspiration) = {}", bi, r.total);
+            Why(hitWhy, "Bardic Inspiration", bi);
             hit = r.total >= ac;
         }
         if (hit && !crit && !attacker->IsPlayer() && target->IsPlayer())
@@ -710,6 +738,7 @@ namespace Dnd
                     bc.reactionUsed = true;
                     r.total -= cut;
                     r.text += Acore::StringFormat(" - {} ({}'s Cutting Words) = {}", cut, bard->GetName(), r.total);
+                    Why(hitWhy, "Cutting Words", -cut);
                     hit = r.total >= ac;
                     break;
                 }
@@ -729,6 +758,7 @@ namespace Dnd
                     int bl = D(4);
                     r.total += bl;
                     r.text += Acore::StringFormat(" + {} (Bless) = {}", bl, r.total);
+                    Why(hitWhy, "Bless (d4, a near miss)", bl);
                     hit = r.total >= ac;
                 }
         if (hit && pc && (type == DMG_LIGHTNING || type == DMG_THUNDER))
@@ -777,6 +807,12 @@ namespace Dnd
                         detail += " (Uncanny Dodge: halved)";
                     }
                 }
+        // where the numbers come from, for the card's mouseover: "RW^<to hit, and advantage>^<damage>" (just before its RA)
+        if (!why.empty())
+            WhyNote(hitWhy, why.substr(1, why.size() - 2));
+        if (dmgWhy.empty() && hit)
+            WhyNote(dmgWhy, dice.Str());
+        SendRoll(attacker, target, "RW^" + Clean(hitWhy).substr(0, 170) + "^" + Clean(dmgWhy).substr(0, 70));
         // "RA^attacker^target^what^d20^bonus^ac^outcome^damage^type^adv^attackerIsPlayer^sides^dmgBonus^r1,r2,..."
         //   outcome: 2 crit, 1 hit, 0 miss, -1 natural 1
         SendRoll(attacker, target, Acore::StringFormat("RA^{}^{}^{}^{}^{}^{}^{}^{}^{}^{}^{}^{}^{}^{}", Clean(attacker->GetName()),
@@ -1025,8 +1061,10 @@ namespace Dnd
     }
 
     // a shove's worth of push straight away from 'from' (Pushing Attack, Shove, Repelling Blast)
-    // a shove's flight to (x, y, z); a player in a fight may be moved off their turn this way (OnPlayerMoved lets it)
-    static void ShoveTo(Unit* target, float x, float y, float z)
+    // a shove's flight to (x, y, z); a player in a fight may be moved off their turn this way (OnPlayerMoved lets it).
+    // The one shoved keeps facing `facing` (whoever pushed it) - a jump spline otherwise turns it to face where it
+    // lands, so it'd fly back and land with its back to you
+    static void ShoveTo(Unit* target, float x, float y, float z, Unit const* facing = nullptr)
     {
         if (Combatant* tc = CombatantOf(target->GetGUID()); tc && target->IsPlayer())
         {
@@ -1034,7 +1072,7 @@ namespace Dnd
             tc->lastPos.Relocate(x, y, z);
         }
         target->GetMotionMaster()->Clear();
-        target->GetMotionMaster()->MoveJump(x, y, z, 12.f, 4.f);
+        target->GetMotionMaster()->MoveJump(x, y, z, 12.f, 4.f, 0, facing);
     }
 
     static void PushAway(Unit* from, Unit* target, float dist)
@@ -1044,7 +1082,7 @@ namespace Dnd
         float y = target->GetPositionY() + std::sin(ang) * dist;
         float z = target->GetPositionZ();
         target->UpdateGroundPositionZ(x, y, z);
-        ShoveTo(target, x, y, z);
+        ShoveTo(target, x, y, z, from);
     }
 
     // the creatures in the fight within r m of u (Arms of Hadar, Fey Presence)
@@ -1151,6 +1189,18 @@ namespace Dnd
             w.dice.sides = die;
     }
 
+    // the to-hit and damage pieces every weapon attack starts from: the ability, and proficiency - or plainly not
+    static void WeaponWhy(Player* p, WeaponInfo const& w, int mod)
+    {
+        static char const* const names[] = { "STR", "DEX", "CON", "INT", "WIS", "CHA" };
+        Why(sHitWhy, names[w.ability], mod);
+        if (w.proficient)
+            Why(sHitWhy, "Proficiency", Prof(Level(p)));
+        else
+            WhyNote(sHitWhy, "not proficient with " + w.name + " +0");
+        Why(sDmgWhy, names[w.ability], mod);
+    }
+
     static WeaponInfo PlayerWeapon(Player* p, uint8 slot = EQUIPMENT_SLOT_MAINHAND)
     {
         WeaponInfo w{ Dice::Parse("1"), DMG_BLUDGEONING, STR, true, "Unarmed Strike" };
@@ -1247,19 +1297,27 @@ namespace Dnd
             return false;
         int mod = AbilityMod(p, w.ability);
         int bonus = mod + (w.proficient ? Prof(Level(p)) : 0);
+        WeaponWhy(p, w, mod);
         if (HasStyle(p, "Archery"))
+        {
             bonus += 2;                      // Fighting Style: Archery
+            Why(sHitWhy, "Archery", 2);
+        }
         w.dice.bonus = mod;
         if (int magic = MagicBonus(p, EQUIPMENT_SLOT_RANGED))
         {
             bonus += magic;
             w.dice.bonus += magic;
+            Why(sHitWhy, "magic weapon", magic);
+            Why(sDmgWhy, "magic weapon", magic);
         }
         if (w.thrown && HasFeat(p, "Tavern Brawler"))
         {
             int str = AbilityMod(p, STR);    // Tavern Brawler: Strength again on thrown attacks and damage
             bonus += str;
             w.dice.bonus += str;
+            Why(sHitWhy, "Tavern Brawler", str);
+            Why(sDmgWhy, "Tavern Brawler", str);
         }
         if (IsFighter(p) && Level(p) >= 3 && IsSubclass(p, "Champion"))
             sCritMin = 19;                   // Improved Critical
@@ -1302,17 +1360,22 @@ namespace Dnd
         w.thrown = true;
         int mod = AbilityMod(p, w.ability);
         int bonus = mod + (w.proficient ? Prof(Level(p)) : 0);
+        WeaponWhy(p, w, mod);
         w.dice.bonus = mod;
         if (int magic = MagicBonus(p, EQUIPMENT_SLOT_MAINHAND))
         {
             bonus += magic;
             w.dice.bonus += magic;
+            Why(sHitWhy, "magic weapon", magic);
+            Why(sDmgWhy, "magic weapon", magic);
         }
         if (HasFeat(p, "Tavern Brawler"))
         {
             int str = AbilityMod(p, STR);    // Tavern Brawler: Strength again on thrown attacks and damage
             bonus += str;
             w.dice.bonus += str;
+            Why(sHitWhy, "Tavern Brawler", str);
+            Why(sDmgWhy, "Tavern Brawler", str);
         }
         if (IsFighter(p) && Level(p) >= 3 && IsSubclass(p, "Champion"))
             sCritMin = 19;                   // Improved Critical
@@ -1558,15 +1621,26 @@ namespace Dnd
         WeaponInfo w = PlayerWeapon(p, EQUIPMENT_SLOT_OFFHAND);
         int mod = AbilityMod(p, w.ability);
         int bonus = mod + (w.proficient ? Prof(Level(p)) : 0);
+        WeaponWhy(p, w, mod);
         w.dice.bonus = (mod < 0 || HasStyle(p, "Two-Weapon Fighting")) ? mod : 0;
+        sDmgWhy.clear();
+        if (w.dice.bonus)
+            Why(sDmgWhy, mod < 0 ? "ability" : "Two-Weapon Fighting", w.dice.bonus);
+        else
+            WhyNote(sDmgWhy, "off hand: no ability modifier (Two-Weapon Fighting style adds it)");
         if (int magic = MagicBonus(p, EQUIPMENT_SLOT_OFFHAND))
         {
             bonus += magic;
             w.dice.bonus += magic;
+            Why(sHitWhy, "magic weapon", magic);
+            Why(sDmgWhy, "magic weapon", magic);
         }
         Combatant* me = CombatantOf(p->GetGUID());
         if (me && me->raging && w.ability == STR)
+        {
             w.dice.bonus += 2;               // Rage
+            Why(sDmgWhy, "Rage", 2);
+        }
         p->SetFacingToObject(target);
         sSneakReady = w.finesse && SneakReady(p);
         bool hit = AttackRoll(p, target, "Off-Hand Attack (" + w.name + ")", bonus, w.dice, w.type, spell, true, false);
@@ -1595,23 +1669,33 @@ namespace Dnd
         WeaponInfo w = PlayerWeapon(p);
         int mod = AbilityMod(p, w.ability);
         int bonus = mod + (w.proficient ? Prof(Level(p)) : 0);
+        WeaponWhy(p, w, mod);
         w.dice.bonus = mod + (w.unarmed && !w.monk ? 1 : 0);  // an unarmed strike: 1 + Strength (a monk: the die)
+        if (w.unarmed && !w.monk)
+            Why(sDmgWhy, "unarmed", 1);
         if (w.unarmed && HasFeat(p, "Tavern Brawler"))
         {
             int str = AbilityMod(p, STR);    // Tavern Brawler: Strength again on unarmed attacks and damage
             bonus += str;
             w.dice.bonus += str;
+            Why(sHitWhy, "Tavern Brawler", str);
+            Why(sDmgWhy, "Tavern Brawler", str);
         }
         if (!w.unarmed && HasFeat(p, "Savage Attacker"))
             w.dice.rollTwice = true;
         Combatant* me = CombatantOf(p->GetGUID());
         if (me && me->raging && w.ability == STR)
+        {
             w.dice.bonus += 2;               // Rage
+            Why(sDmgWhy, "Rage", 2);
+        }
         if (!w.unarmed)
             if (int magic = MagicBonus(p, EQUIPMENT_SLOT_MAINHAND))
             {
                 bonus += magic;              // a +1 weapon: +1 to hit and to damage
                 w.dice.bonus += magic;
+                Why(sHitWhy, "magic weapon", magic);
+                Why(sDmgWhy, "magic weapon", magic);
             }
         if (me && w.monk && spell && (spell->Id == SPELL_ATTACK || spell->Id == SPELL_STUNNING_STRIKE))
             me->attackedUnarmed = true;      // Martial Arts: a bonus strike follows
@@ -1620,7 +1704,10 @@ namespace Dnd
         if (w.name != "Unarmed Strike")
         {
             if (!w.twoHanded && !w.offhandWeapon && HasStyle(p, "Dueling"))
+            {
                 w.dice.bonus += 2;           // Fighting Style: Dueling
+                Why(sDmgWhy, "Dueling", 2);
+            }
             if (w.twoHanded && HasStyle(p, "Great Weapon Fighting"))
                 w.dice.rerollLow = true;     // Fighting Style: Great Weapon Fighting
         }
@@ -2542,12 +2629,7 @@ namespace Dnd
                 {
                     if (!SavingThrow(p, target, STR, dc, false, "Pushing Attack"))
                     {
-                        float ang = p->GetAngle(target);
-                        float x = target->GetPositionX() + std::cos(ang) * 4.5f;
-                        float y = target->GetPositionY() + std::sin(ang) * 4.5f;
-                        float z = target->GetPositionZ();
-                        target->UpdateGroundPositionZ(x, y, z);
-                        ShoveTo(target, x, y, z);
+                        PushAway(p, target, 4.5f);
                         Narrate(p, target, Acore::StringFormat("   {} is driven back 4.5 m.", Who(target)));
                     }
                 }
@@ -2702,14 +2784,7 @@ namespace Dnd
                         ok ? "|cff40ff40SUCCESS|r" : "|cffaaaaaaFAILED|r"));
                 }
                 if (ok)
-                {
-                    float ang = p->GetAngle(target);
-                    float x = target->GetPositionX() + std::cos(ang) * 4.5f;
-                    float y = target->GetPositionY() + std::sin(ang) * 4.5f;
-                    float z = target->GetPositionZ();
-                    target->UpdateGroundPositionZ(x, y, z);
-                    ShoveTo(target, x, y, z);
-                }
+                    PushAway(p, target, 4.5f);
                 break;
             }
             case SPELL_FIRE_BOLT:
@@ -2998,7 +3073,7 @@ namespace Dnd
                     float y = target->GetPositionY() + std::sin(ang) * 1.5f;
                     float z = target->GetPositionZ();
                     target->UpdateGroundPositionZ(x, y, z);
-                    ShoveTo(target, x, y, z);
+                    ShoveTo(target, x, y, z, p);
                     Narrate(p, target, Acore::StringFormat("   The mites drive {} 1.5 m.", Who(target)));
                 }
                 break;
@@ -3477,10 +3552,47 @@ namespace Dnd
                 float dist = p->GetExactDist2d(&dest);
                 float go = std::min(max, dist);
                 float ang = p->GetAngle(&dest);
-                float x = p->GetPositionX() + std::cos(ang) * go;
-                float y = p->GetPositionY() + std::sin(ang) * go;
-                float z = dist <= max ? dest.GetPositionZ() : p->GetPositionZ();
+                float sx = p->GetPositionX(), sy = p->GetPositionY(), sz = p->GetPositionZ();
+                // A wall, a building or a tree trunk in the way: the leap ends against it, never through it (as Misty
+                // Step's does). Then the ground on the way, every 0.75 m: where it rises higher than a leap clears
+                // (LEAP_CLEARS above both ends) it ends short of there; any lower bump, the arc goes high enough to
+                // clear - it's a parabola over the line from take-off to landing, so a long leap up a hill would
+                // otherwise cut straight through the hillside
+                float const LEAP_CLEARS = 3.f;
+                Position wall = p->GetFirstCollisionPosition(go, ang - p->GetOrientation());
+                float clearWay = p->GetExactDist2d(&wall);
+                bool blocked = clearWay + 0.3f < go;
+                go = std::min(go, clearWay);
+                float x = sx + std::cos(ang) * go;
+                float y = sy + std::sin(ang) * go;
+                float z = (!blocked && dist <= max) ? dest.GetPositionZ() : sz;
                 p->UpdateGroundPositionZ(x, y, z);
+                float rise = 0.f, lastGround = sz;
+                int steps = std::max(1, int(go / 0.75f));
+                for (int i = 1; i < steps; ++i)
+                {
+                    float t = float(i) / float(steps);
+                    float px = sx + std::cos(ang) * go * t, py = sy + std::sin(ang) * go * t;
+                    float gz = p->GetMapHeight(px, py, std::max(sz, z) + LEAP_CLEARS + 2.f);
+                    if (gz < -10000.f)
+                        continue;                    // (no ground found there: a gap - the arc carries over it)
+                    if (gz > std::max(sz, z) + LEAP_CLEARS)
+                    {
+                        float back = go * float(i - 1) / float(steps);     // too high to clear: land just short of it
+                        x = sx + std::cos(ang) * back;
+                        y = sy + std::sin(ang) * back;
+                        z = std::max(sz, lastGround);
+                        p->UpdateGroundPositionZ(x, y, z);
+                        go = back;
+                        blocked = true;
+                        break;
+                    }
+                    rise = std::max(rise, gz - (sz + (z - sz) * t));
+                    lastGround = gz;
+                }
+                // the arc's height over that line: at least a metre, a fifth of the leap, and clear of every bump
+                float height = std::max({ 1.f, 0.2f * go, rise + 1.f });
+                float speedZ = std::sqrt(2.f * 19.2911f * height);     // (Movement::gravity: a jump's apex is v^2 / 2g)
                 if (Combatant* c = CombatantOf(p->GetGUID()))
                 {
                     // jumping doesn't spend movement and doesn't provoke opportunity attacks (BG3 rules)
@@ -3488,8 +3600,9 @@ namespace Dnd
                     c->lastPos.Relocate(x, y, z);
                     SetRooted(p, false);
                 }
-                p->GetMotionMaster()->MoveJump(x, y, z, 14.f, 7.f);
-                Narrate(p, nullptr, Acore::StringFormat("{} jumps {:.1f} m (max {:.1f} m).", Who(p), go, max));
+                p->GetMotionMaster()->MoveJump(x, y, z, 14.f, speedZ);
+                Narrate(p, nullptr, blocked ? Acore::StringFormat("{} jumps {:.1f} m - as far as the way allows.", Who(p), go)
+                    : Acore::StringFormat("{} jumps {:.1f} m (max {:.1f} m).", Who(p), go, max));
                 break;
             }
             case SPELL_MISTY_STEP:
@@ -4409,25 +4522,67 @@ namespace Dnd
                 c.carrying.push_back(item);
     }
 
+    // What the fallen leave (tools/loot.py), with the potions and scrolls they carried and didn't use: rolled for the
+    // players clearing the encounter for the first time, and left on the body - right-click it, the loot window. The
+    // bodies take turns among those players (a group shares each one by its loot rules), and a laden body lingers.
+    // One still standing (it gave up) or gone already hands its things over instead.
+    static constexpr uint32 LOOT_CORPSE_SECONDS = 300;
+
     void CreatureDrops(Encounter& e, std::vector<Player*> const& takers)
     {
         if (takers.empty())
             return;
+        std::size_t turn = 0;
         for (Combatant& c : e.order)
         {
-            if (c.player || c.extra || c.carrying.empty())
+            if (c.player || c.extra)
                 continue;
+            std::vector<std::pair<uint32, uint32>> items;        // item, count
             for (uint32 item : c.carrying)
+                items.emplace_back(item, 1);
+            c.carrying.clear();
+            uint32 coin = 0;
+            Creature* cr = ObjectAccessor::GetCreature(*takers.front(), c.guid);
+            if (cr)
             {
-                Player* p = takers[urand(0, uint32(takers.size()) - 1)];
+                CreatureStats const& st = StatsOrDefault(cr);
+                if (st.coinMax && roll_chance_f(st.coinChance))  // (not the d20s: a test's rigged dice stay where they belong)
+                    coin = urand(st.coinMin, st.coinMax);
+                for (CreatureDrop const& d : st.drops)
+                    if (roll_chance_f(d.chance))
+                        items.emplace_back(Acore::Containers::SelectRandomContainerElement(d.items), urand(d.minCount, d.maxCount));
+            }
+            if (items.empty() && !coin)
+                continue;
+            Player* p = takers[turn++ % takers.size()];
+            if (cr && cr->isDead() && cr->IsInWorld())
+            {
+                cr->loot.clear();
+                cr->loot.lootOwnerGUID = p->GetGUID();
+                cr->loot.sourceWorldObjectGUID = cr->GetGUID();
+                for (auto const& [item, count] : items)
+                    cr->loot.AddItem(LootStoreItem(item, 0, 100.f, false, LOOT_MODE_DEFAULT, 0, int32(count), uint8(count)));
+                cr->loot.gold = coin;
+                cr->SetLootRecipient(p, true);
+                cr->SetDynamicFlag(UNIT_DYNFLAG_LOOTABLE);
+                cr->SetCorpseRemoveTime(LOOT_CORPSE_SECONDS);
+                Narrate(p, nullptr, Acore::StringFormat("|cffffd100{} has something on it - right-click the body to look.|r", c.name));
+                continue;
+            }
+            if (coin)
+            {
+                p->ModifyMoney(int32(coin));
+                Log(p, Acore::StringFormat("|cffffd100{} had {} copper on it.|r", c.name, coin));
+            }
+            for (auto const& [item, count] : items)
+            {
                 ItemTemplate const* t = sObjectMgr->GetItemTemplate(item);
                 std::string name = t ? t->Name1 : "something";
-                if (p->AddItem(item, 1))
+                if (p->AddItem(item, count))
                     Narrate(p, nullptr, Acore::StringFormat("|cffffd100{} carried {} - {} takes it.|r", c.name, name, p->GetName()));
                 else
                     Log(p, Acore::StringFormat("|cffff8040Your bags are full: {}'s {} stays behind.|r", c.name, name));
             }
-            c.carrying.clear();
         }
     }
 
@@ -4539,7 +4694,8 @@ namespace Dnd
         // its spells (with uses left), and a scroll it carries (a spell, once: index 100 + where it is in what it carries)
         std::vector<std::pair<CastDef const*, int>> cands;
         for (std::size_t i = 0; i < s.spells.size() && i < me->castUsed.size(); ++i)
-            if (CastDef const* sd = FindCast(s.spells[i].id); sd && !(s.spells[i].uses && me->castUsed[i] >= s.spells[i].uses))
+            if (CastDef const* sd = FindCast(s.spells[i].id); sd &&
+                !(s.spells[i].uses && me->castUsed[i] >= s.spells[i].uses + me->castBonus))   // (a bigger party: more uses)
                 cands.emplace_back(sd, int(i));
         for (std::size_t k = 0; k < me->carrying.size(); ++k)
             if (ItemTemplate const* t = sObjectMgr->GetItemTemplate(me->carrying[k]))
@@ -4953,7 +5109,7 @@ namespace Dnd
         Dice dice{ d->n * (d->level ? 1 : cd), d->sides, 0 };
         sCurSpell = 0;
         std::string left = carried ? " (from the scroll)" : s.spells[i].uses ?
-            Acore::StringFormat(" ({} left)", int(s.spells[i].uses) - int(me->castUsed[i])) : "";
+            Acore::StringFormat(" ({} left)", int(s.spells[i].uses) + int(me->castBonus) - int(me->castUsed[i])) : "";
         Narrate(cr, t, Acore::StringFormat("{} casts |cffd080ff{}|r{} (save DC {}, +{} to hit).", Who(cr), name, left, dc, atk));
         // who it reaches
         std::vector<Unit*> caught;

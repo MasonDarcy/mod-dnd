@@ -10,6 +10,7 @@
 
 #include "Bag.h"
 #include "Config.h"
+#include "DatabaseEnv.h"
 #include "GameGraveyard.h"
 #include "Creature.h"
 #include "GameTime.h"
@@ -27,6 +28,7 @@
 #include "DBCStores.h"
 #include <algorithm>
 #include <cmath>
+#include <map>
 
 namespace Dnd
 {
@@ -1020,11 +1022,83 @@ namespace Dnd
     // and a legendary action a round per player beyond the first. (The self-test sets its own size: 1, unless a test
     // asks.)
     static int sTunedOverride = 0;
+    static int sPartySetting = 0;            // the host's (characters.dnd_server_setting 'party_size'; 0: none, the config's)
     void SetTunedPartySize(int players) { sTunedOverride = players; }
     int TunedPartySize()
     {
         static int const configured = std::clamp(sConfigMgr->GetOption<int32>("Dnd.PartySize", 2), 1, 4);
-        return sTunedOverride > 0 ? std::clamp(sTunedOverride, 1, 4) : configured;
+        if (sTunedOverride > 0)
+            return std::clamp(sTunedOverride, 1, 4);
+        return sPartySetting > 0 ? sPartySetting : configured;
+    }
+
+    // the host's difficulty (.dnd difficulty, the control panel): creatures' hit points and the DCs of an encounter's
+    // talk checks, in percent of what's written (100: as written). A self-test plays it as written unless it asks
+    static int sHpPct = 0, sDcPct = 0, sTestHpPct = 0, sTestDcPct = 0;
+    int DifficultyHpPct() { return Test::Running() ? (sTestHpPct ? sTestHpPct : 100) : (sHpPct ? sHpPct : 100); }
+    int DifficultyDcPct() { return Test::Running() ? (sTestDcPct ? sTestDcPct : 100) : (sDcPct ? sDcPct : 100); }
+    void SetTestDifficulty(int hpPct, int dcPct) { sTestHpPct = hpPct; sTestDcPct = dcPct; }
+    int TalkDc(int dc) { return std::max(1, (dc * DifficultyDcPct() + 50) / 100); }
+
+    void SetDifficulty(int hpPct, int dcPct)
+    {
+        sHpPct = std::clamp(hpPct, 50, 300);
+        sDcPct = std::clamp(dcPct, 50, 200);
+        CharacterDatabase.DirectExecute(Acore::StringFormat("REPLACE INTO dnd_server_setting (name, value) VALUES ('hp_pct', {}), "
+            "('talk_dc_pct', {})", sHpPct, sDcPct));
+    }
+
+    void LoadPartySetting()
+    {
+        sPartySetting = 0;
+        sHpPct = sDcPct = 0;
+        if (QueryResult r = CharacterDatabase.Query("SELECT name, value FROM dnd_server_setting"))
+            do
+            {
+                std::string name = r->Fetch()[0].Get<std::string>();
+                int v = r->Fetch()[1].Get<int32>();
+                if (name == "party_size")
+                    sPartySetting = std::clamp(v, 0, 4);
+                else if (name == "hp_pct")
+                    sHpPct = std::clamp(v, 50, 300);
+                else if (name == "talk_dc_pct")
+                    sDcPct = std::clamp(v, 50, 200);
+            } while (r->NextRow());
+    }
+
+    // 1-4; 0 clears it (back to the config's Dnd.PartySize)
+    void SetPartySetting(int players)
+    {
+        sPartySetting = std::clamp(players, 0, 4);
+        if (sPartySetting)
+            CharacterDatabase.DirectExecute(Acore::StringFormat(
+                "REPLACE INTO dnd_server_setting (name, value) VALUES ('party_size', {})", sPartySetting));
+        else
+            CharacterDatabase.DirectExecute("DELETE FROM dnd_server_setting WHERE name = 'party_size'");
+    }
+    int PartySetting() { return sPartySetting; }
+
+    static std::map<std::pair<uint32, int>, PartyTuning> sPartyTuning;
+    void LoadPartyTuning()
+    {
+        sPartyTuning.clear();
+        if (QueryResult r = WorldDatabase.Query("SELECT encounter_id, party, hp_pct, legendary, spell_bonus FROM dnd_party_tuning"))
+            do
+            {
+                Field* f = r->Fetch();
+                PartyTuning t;
+                t.hpPct = f[2].Get<uint16>();
+                t.legendary = f[3].Get<uint8>();
+                t.spellBonus = f[4].Get<uint8>();
+                sPartyTuning[{ f[0].Get<uint32>(), int(f[1].Get<uint8>()) }] = t;
+            } while (r->NextRow());
+        LOG_INFO("module", "mod-dnd: party tuning for {} encounter sizes", sPartyTuning.size());
+    }
+
+    PartyTuning const* GetPartyTuning(uint32 encounterId, int players)
+    {
+        auto itr = sPartyTuning.find({ encounterId, players });
+        return itr == sPartyTuning.end() ? nullptr : &itr->second;
     }
 
     int PartyHelp(int players) { return std::clamp(players, 1, 4) - 1; }
@@ -1053,6 +1127,8 @@ namespace Dnd
             originals[i]->legendary = originals[i]->legendaryMax = 0;
         Combatant& boss = *originals.front();
         uint8 now = uint8(lone ? std::max<int>(PartyHelp(n), minLegendary) : minLegendary);
+        if (PartyTuning const* t = GetPartyTuning(e.defId, n))
+            now = std::max(t->legendary, minLegendary);  // (tools/balance.py worked it out for this size)
         if (now > boss.legendaryMax)
             boss.legendary = uint8(boss.legendary + (now - boss.legendaryMax));
         boss.legendaryMax = now;
@@ -1065,17 +1141,20 @@ namespace Dnd
         int n = TunedPartySize();
         Reinforce(e, n);
         bool lonerHp = e.legendaryHelp;
+        PartyTuning const* tuning = GetPartyTuning(e.defId, n);
+        float scale = (tuning ? tuning->hpPct / 100.f : PartyHpScale(n, lonerHp)) * DifficultyHpPct() / 100.f;
         bool changed = false;
         for (Combatant& c : e.order)
         {
             if (c.player || c.gone || !c.alive || c.extra)
                 continue;
+            c.castBonus = tuning ? tuning->spellBonus : 0;
             Creature* cr = e.GetUnit(c) ? e.GetUnit(c)->ToCreature() : nullptr;
             if (!cr || !cr->IsAlive())
                 continue;
             if (!c.baseHp)
                 c.baseHp = std::max<uint32>(1, cr->GetMaxHealth());
-            uint32 want = std::max<uint32>(1, uint32(std::lround(float(c.baseHp) * PartyHpScale(n, lonerHp))));
+            uint32 want = std::max<uint32>(1, uint32(std::lround(float(c.baseHp) * scale)));
             uint32 oldMax = cr->GetMaxHealth();
             if (want == oldMax)
                 continue;
@@ -1246,6 +1325,7 @@ namespace Dnd
             else
                 SetRooted(p, false);
             p->CombatStop();
+            p->SetSheath(SHEATH_STATE_UNARMED);  // weapons away: 3.3.5 leaves them drawn after a fight until Z is pressed
             for (uint32 aura : { uint32(SPELL_RAGE_AURA), uint32(SPELL_HIDDEN_AURA), uint32(SPELL_DODGE_AURA), uint32(SPELL_REBUKE_AURA) })
                 p->RemoveAurasDueToSpell(aura);      // Rage, hiding and Patient Defense end with the fight
             sThreatSent.erase(p->GetGUID());
@@ -1716,11 +1796,14 @@ namespace Dnd
         }
         if (!boss || party.empty())
             return;                              // the lair answers its master, and only while there's someone to hurt
+        // off: stopped by something the party did, or meant only for a bigger party than the fights are tuned for
+        int tuned = TunedPartySize();
+        auto off = [&](int i) { return (*lair)[i].partyMin > tuned || LairStopped((*lair)[i], party); };
         std::vector<int> pick;
         for (int i = 0; i < int(lair->size()); ++i)
-            if (i != e.lairLast && !LairStopped((*lair)[i], party))
+            if (i != e.lairLast && !off(i))
                 pick.push_back(i);
-        if (pick.empty() && e.lairLast >= 0 && e.lairLast < int(lair->size()) && !LairStopped((*lair)[e.lairLast], party))
+        if (pick.empty() && e.lairLast >= 0 && e.lairLast < int(lair->size()) && !off(e.lairLast))
             pick.push_back(e.lairLast);          // (only one left: it may come round again)
         if (pick.empty())
             return;

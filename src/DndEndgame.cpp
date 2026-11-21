@@ -77,7 +77,7 @@ namespace Dnd
         sPortals.clear();
         sElixirSpells.clear();
         if (QueryResult r = WorldDatabase.Query("SELECT encounter_id, kind, name, text, dice, dmg_type, save_abil, dc, radius, "
-            "entry, most, stop FROM dnd_lair ORDER BY encounter_id, idx"))
+            "entry, most, stop, party_min FROM dnd_lair ORDER BY encounter_id, idx"))
             do
             {
                 Field* f = r->Fetch();
@@ -93,6 +93,7 @@ namespace Dnd
                 a.entry = f[9].Get<uint32>();
                 a.most = f[10].Get<uint8>();
                 a.stop = f[11].Get<std::string>();
+                a.partyMin = f[12].Get<uint8>();
                 sLairs[f[0].Get<uint32>()].push_back(a);
             } while (r->NextRow());
         if (QueryResult r = WorldDatabase.Query("SELECT encounter_id, item, count, money, title FROM dnd_encounter_reward"))

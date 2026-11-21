@@ -16,24 +16,57 @@ CREATE TABLE `dnd_lair` (
   `entry` INT UNSIGNED NOT NULL DEFAULT 0,
   `most` TINYINT UNSIGNED NOT NULL DEFAULT 2,
   `stop` VARCHAR(48) NOT NULL DEFAULT '',
+  `party_min` TINYINT UNSIGNED NOT NULL DEFAULT 1,
   PRIMARY KEY (`encounter_id`, `idx`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 INSERT INTO `dnd_lair` VALUES
-(222, 1, 'burst', 'Banshee''s Wail', 'The queen''s grief takes a voice of its own, and the dais rings with it.', '2d8', 'Psychic', 'WIS', 15, 4.0, 0, 0, ''),
-(222, 2, 'burst', 'Plague Vents', 'Grates in the floor cough green: the Apothecarium''s breath, piped up to the throne.', '3d6', 'Poison', 'CON', 15, 3.0, 0, 0, 'cleared:218'),
-(222, 3, 'grip', 'Grasping Dead', 'Cold hands come up through the flagstones, the city''s unburied, and they hold on.', '', 'Necrotic', 'STR', 15, 3.0, 0, 0, 'found:lordaeron_ash'),
-(222, 4, 'call', 'The Queen''s Guard', 'A door in the dark opens, and a Royal Dreadguard steps through.', '', 'Slashing', 'DEX', 0, 0.0, 13839, 2, 'cleared:212'),
-(218, 1, 'burst', 'Boiling Vats', 'A vat of half-made plague boils over, and the floor runs green.', '2d6', 'Poison', 'CON', 13, 3.0, 0, 0, ''),
-(218, 2, 'call', 'The Experiment', 'Something lurches out of a cage at the back.', '', 'Slashing', 'DEX', 0, 0.0, 17895, 1, ''),
-(236, 1, 'burst', 'Thunder of Hooves', 'The lodge floor shakes as if a herd were running under it, and the boards jump.', '2d8', 'Thunder', 'DEX', 15, 4.0, 0, 0, ''),
-(236, 2, 'burst', 'Grimtotem Venom', 'A clay pot of Magatha''s brewing cracks in the fire, and the smoke is green.', '3d6', 'Poison', 'CON', 15, 3.0, 0, 0, 'cleared:232'),
-(236, 3, 'call', 'War Drums', 'The war drums sound from the rise below, and an Honor Guard answers them.', '', 'Slashing', 'DEX', 0, 0.0, 3083, 2, 'cleared:234'),
-(236, 4, 'grip', 'Mesa Gale', 'A gale comes howling off the edge of the mesa and pins whoever it catches.', '', 'Thunder', 'STR', 15, 3.0, 0, 0, 'found:stillwind_totem'),
-(251, 1, 'burst', 'Doomhammer''s Thunder', 'The Warchief''s hammer strikes the floor of the hold, and the thunder rolls outward.', '2d8', 'Thunder', 'DEX', 15, 4.0, 0, 0, ''),
-(251, 2, 'burst', 'Chain Lightning', 'The spirits of the storm answer the Warchief''s call, and lightning leaps across the hold.', '3d6', 'Lightning', 'DEX', 15, 3.0, 0, 0, 'cleared:249'),
-(251, 3, 'call', 'The Kor''kron Answer', 'Boots on the stair: a Kor''kron Elite runs in to stand by his Warchief.', '', 'Slashing', 'DEX', 0, 0.0, 14304, 2, 'cleared:246'),
-(251, 4, 'burst', 'Fel Fire', 'Green fire licks up from a brazier no orc lit - the Burning Blade''s gift to the hold.', '3d6', 'Fire', 'DEX', 15, 3.0, 0, 0, 'cleared:240'),
-(251, 5, 'grip', 'Earthquake', 'The earth under Grommash Hold heaves and cracks, and holds whoever stands on it.', '', 'Bludgeoning', 'STR', 15, 4.0, 0, 0, 'found:earthmother_stone');
+(222, 1, 'burst', 'Banshee''s Wail', 'The queen''s grief takes a voice of its own, and the dais rings with it.', '2d8', 'Psychic', 'WIS', 15, 4.0, 0, 0, '', 1),
+(222, 2, 'burst', 'Plague Vents', 'Grates in the floor cough green: the Apothecarium''s breath, piped up to the throne.', '3d6', 'Poison', 'CON', 15, 3.0, 0, 0, 'cleared:218', 1),
+(222, 3, 'grip', 'Grasping Dead', 'Cold hands come up through the flagstones, the city''s unburied, and they hold on.', '', 'Necrotic', 'STR', 15, 3.0, 0, 0, 'found:lordaeron_ash', 1),
+(222, 4, 'call', 'The Queen''s Guard', 'A door in the dark opens, and a Royal Dreadguard steps through.', '', 'Slashing', 'DEX', 0, 0.0, 13839, 2, 'cleared:212', 2),
+(218, 1, 'burst', 'Boiling Vats', 'A vat of half-made plague boils over, and the floor runs green.', '2d6', 'Poison', 'CON', 13, 3.0, 0, 0, '', 1),
+(218, 2, 'call', 'The Experiment', 'Something lurches out of a cage at the back.', '', 'Slashing', 'DEX', 0, 0.0, 17895, 1, '', 2),
+(236, 1, 'burst', 'Thunder of Hooves', 'The lodge floor shakes as if a herd were running under it, and the boards jump.', '2d8', 'Thunder', 'DEX', 15, 4.0, 0, 0, '', 1),
+(236, 2, 'burst', 'Grimtotem Venom', 'A clay pot of Magatha''s brewing cracks in the fire, and the smoke is green.', '3d6', 'Poison', 'CON', 15, 3.0, 0, 0, 'cleared:232', 1),
+(236, 3, 'call', 'War Drums', 'The war drums sound from the rise below, and an Honor Guard answers them.', '', 'Slashing', 'DEX', 0, 0.0, 3083, 2, 'cleared:234', 2),
+(236, 4, 'grip', 'Mesa Gale', 'A gale comes howling off the edge of the mesa and pins whoever it catches.', '', 'Thunder', 'STR', 15, 3.0, 0, 0, 'found:stillwind_totem', 1),
+(251, 1, 'burst', 'Doomhammer''s Thunder', 'The Warchief''s hammer strikes the floor of the hold, and the thunder rolls outward.', '2d8', 'Thunder', 'DEX', 15, 4.0, 0, 0, '', 1),
+(251, 2, 'burst', 'Chain Lightning', 'The spirits of the storm answer the Warchief''s call, and lightning leaps across the hold.', '3d6', 'Lightning', 'DEX', 15, 3.0, 0, 0, 'cleared:249', 1),
+(251, 3, 'call', 'The Kor''kron Answer', 'Boots on the stair: a Kor''kron Elite runs in to stand by his Warchief.', '', 'Slashing', 'DEX', 0, 0.0, 14304, 2, 'cleared:246', 2),
+(251, 4, 'burst', 'Fel Fire', 'Green fire licks up from a brazier no orc lit - the Burning Blade''s gift to the hold.', '3d6', 'Fire', 'DEX', 15, 3.0, 0, 0, 'cleared:240', 1),
+(251, 5, 'grip', 'Earthquake', 'The earth under Grommash Hold heaves and cracks, and holds whoever stands on it.', '', 'Bludgeoning', 'STR', 15, 4.0, 0, 0, 'found:earthmother_stone', 1),
+(9, 1, 'burst', 'Killing Frost', 'Frost races out across the ground and bites at whoever stands in it.', '1d6', 'Cold', 'CON', 11, 3.0, 0, 0, '', 3),
+(9, 2, 'call', 'Reinforcements', 'Another of them answers the noise and comes running.', '', 'Slashing', 'DEX', 0, 0.0, 706, 1, '', 4),
+(13, 1, 'burst', 'Killing Frost', 'Frost races out across the ground and bites at whoever stands in it.', '2d6', 'Cold', 'CON', 12, 3.0, 0, 0, '', 3),
+(16, 1, 'burst', 'Killing Frost', 'Frost races out across the ground and bites at whoever stands in it.', '2d6', 'Cold', 'CON', 12, 3.0, 0, 0, '', 3),
+(16, 2, 'call', 'Reinforcements', 'Another of them answers the noise and comes running.', '', 'Slashing', 'DEX', 0, 0.0, 1122, 1, '', 4),
+(33, 1, 'burst', 'Loose Scree', 'Stones come skittering down the slope in a rattling rush.', '2d6', 'Bludgeoning', 'DEX', 13, 3.0, 0, 0, '', 3),
+(33, 2, 'call', 'Reinforcements', 'Another of them answers the noise and comes running.', '', 'Slashing', 'DEX', 0, 0.0, 1181, 1, '', 4),
+(60, 1, 'burst', 'Grave Chill', 'The ground breathes out a deathly cold.', '3d6', 'Necrotic', 'CON', 14, 3.0, 0, 0, '', 3),
+(60, 2, 'call', 'Reinforcements', 'Another of them answers the noise and comes running.', '', 'Slashing', 'DEX', 0, 0.0, 1159, 1, '', 4),
+(64, 1, 'grip', 'Sucking Mire', 'The bog gives under someone''s feet and takes hold of their legs.', '', 'Bludgeoning', 'STR', 14, 3.0, 0, 0, '', 3),
+(64, 2, 'call', 'Reinforcements', 'Another of them answers the noise and comes running.', '', 'Slashing', 'DEX', 0, 0.0, 1036, 1, '', 4),
+(67, 1, 'burst', 'Flare-Up', 'Embers burst up out of the ground in a spray of sparks.', '3d6', 'Fire', 'DEX', 14, 3.0, 0, 0, '', 3),
+(67, 2, 'call', 'Reinforcements', 'Another of them answers the noise and comes running.', '', 'Slashing', 'DEX', 0, 0.0, 1052, 1, '', 4),
+(112, 1, 'burst', 'Dust Devil', 'A whirl of grit and stones tears across the hardpan.', '3d6', 'Bludgeoning', 'DEX', 14, 3.0, 0, 0, '', 3),
+(112, 2, 'call', 'Reinforcements', 'Another of them answers the noise and comes running.', '', 'Slashing', 'DEX', 0, 0.0, 2717, 1, '', 4),
+(118, 1, 'burst', 'Flare-Up', 'Embers burst up out of the ground in a spray of sparks.', '3d6', 'Fire', 'DEX', 14, 3.0, 0, 0, '', 3),
+(118, 2, 'call', 'Reinforcements', 'Another of them answers the noise and comes running.', '', 'Slashing', 'DEX', 0, 0.0, 2725, 1, '', 4),
+(124, 1, 'burst', 'Dust Devil', 'A whirl of grit and stones tears across the hardpan.', '3d6', 'Bludgeoning', 'DEX', 14, 3.0, 0, 0, '', 3),
+(132, 1, 'burst', 'Flare-Up', 'Embers burst up out of the ground in a spray of sparks.', '3d6', 'Fire', 'DEX', 15, 3.0, 0, 0, '', 3),
+(132, 2, 'call', 'Reinforcements', 'Another of them answers the noise and comes running.', '', 'Slashing', 'DEX', 0, 0.0, 5844, 1, '', 4),
+(134, 1, 'burst', 'Flare-Up', 'Embers burst up out of the ground in a spray of sparks.', '3d6', 'Fire', 'DEX', 15, 3.0, 0, 0, '', 3),
+(134, 2, 'call', 'Reinforcements', 'Another of them answers the noise and comes running.', '', 'Slashing', 'DEX', 0, 0.0, 5862, 1, '', 4),
+(150, 1, 'burst', 'Grave Chill', 'The ground breathes out a deathly cold.', '2d6', 'Necrotic', 'CON', 13, 3.0, 0, 0, '', 3),
+(150, 2, 'call', 'Reinforcements', 'Another of them answers the noise and comes running.', '', 'Slashing', 'DEX', 0, 0.0, 8890, 1, '', 4),
+(170, 1, 'burst', 'Flare-Up', 'Embers burst up out of the ground in a spray of sparks.', '3d6', 'Fire', 'DEX', 14, 3.0, 0, 0, '', 3),
+(170, 2, 'call', 'Reinforcements', 'Another of them answers the noise and comes running.', '', 'Slashing', 'DEX', 0, 0.0, 12416, 1, '', 4),
+(192, 1, 'grip', 'Grasping Undergrowth', 'Bramble and root snag someone''s legs and hold on.', '', 'Bludgeoning', 'STR', 15, 3.0, 0, 0, '', 3),
+(192, 2, 'call', 'Reinforcements', 'Another of them answers the noise and comes running.', '', 'Slashing', 'DEX', 0, 0.0, 478, 1, '', 4),
+(200, 1, 'grip', 'Grasping Undergrowth', 'Bramble and root snag someone''s legs and hold on.', '', 'Bludgeoning', 'STR', 15, 3.0, 0, 0, '', 3),
+(200, 2, 'call', 'Reinforcements', 'Another of them answers the noise and comes running.', '', 'Slashing', 'DEX', 0, 0.0, 43, 1, '', 4),
+(78, 1, 'burst', 'Hail of Stones', 'Rocks rain down from the heights above.', '3d6', 'Bludgeoning', 'DEX', 15, 3.0, 0, 0, '', 3),
+(78, 2, 'call', 'Reinforcements', 'Another of them answers the noise and comes running.', '', 'Slashing', 'DEX', 0, 0.0, 2569, 1, '', 4);
 
 -- what endgame encounters pay instead of XP (first clear): items, coin (copper), a title (CharTitles.dbc)
 DROP TABLE IF EXISTS `dnd_encounter_reward`;
@@ -183,6 +216,54 @@ INSERT INTO `creature_template` SELECT * FROM `dnd_tmp_ct`;
 DROP TEMPORARY TABLE `dnd_tmp_ct`;
 INSERT INTO `creature_template_model` (`CreatureID`, `Idx`, `CreatureDisplayID`, `DisplayScale`, `Probability`, `VerifiedBuild`)
   SELECT 9102004, `Idx`, `CreatureDisplayID`, `DisplayScale`, `Probability`, 0 FROM `creature_template_model` WHERE `CreatureID` = 2708;
+CREATE TEMPORARY TABLE `dnd_tmp_ct` SELECT * FROM `creature_template` WHERE `entry` = 5497;
+UPDATE `dnd_tmp_ct` SET `entry` = 9102011, `name` = 'Magus Ilsabet Crane', `subname` = 'Kirin Tor', `faction` = 35, `npcflag` = 1,
+  `type` = 7, `gossip_menu_id` = 0, `minlevel` = 5, `maxlevel` = 5, `AIName` = '', `ScriptName` = '', `MovementType` = 0,
+  `lootid` = 0, `mingold` = 0, `maxgold` = 0, `flags_extra` = 0;
+INSERT INTO `creature_template` SELECT * FROM `dnd_tmp_ct`;
+DROP TEMPORARY TABLE `dnd_tmp_ct`;
+INSERT INTO `creature_template_model` (`CreatureID`, `Idx`, `CreatureDisplayID`, `DisplayScale`, `Probability`, `VerifiedBuild`)
+  SELECT 9102011, `Idx`, `CreatureDisplayID`, `DisplayScale`, `Probability`, 0 FROM `creature_template_model` WHERE `CreatureID` = 5497;
+CREATE TEMPORARY TABLE `dnd_tmp_ct` SELECT * FROM `creature_template` WHERE `entry` = 1570;
+UPDATE `dnd_tmp_ct` SET `entry` = 9102012, `name` = 'Tobin Ashgrave', `subname` = 'Deathguard Deserter', `faction` = 35, `npcflag` = 1,
+  `type` = 7, `gossip_menu_id` = 0, `minlevel` = 5, `maxlevel` = 5, `AIName` = '', `ScriptName` = '', `MovementType` = 0,
+  `lootid` = 0, `mingold` = 0, `maxgold` = 0, `flags_extra` = 0;
+INSERT INTO `creature_template` SELECT * FROM `dnd_tmp_ct`;
+DROP TEMPORARY TABLE `dnd_tmp_ct`;
+INSERT INTO `creature_template_model` (`CreatureID`, `Idx`, `CreatureDisplayID`, `DisplayScale`, `Probability`, `VerifiedBuild`)
+  SELECT 9102012, `Idx`, `CreatureDisplayID`, `DisplayScale`, `Probability`, 0 FROM `creature_template_model` WHERE `CreatureID` = 1570;
+CREATE TEMPORARY TABLE `dnd_tmp_ct` SELECT * FROM `creature_template` WHERE `entry` = 4944;
+UPDATE `dnd_tmp_ct` SET `entry` = 9102013, `name` = 'Envoy Garrel Thane', `subname` = 'Theramore', `faction` = 35, `npcflag` = 1,
+  `type` = 7, `gossip_menu_id` = 0, `minlevel` = 5, `maxlevel` = 5, `AIName` = '', `ScriptName` = '', `MovementType` = 0,
+  `lootid` = 0, `mingold` = 0, `maxgold` = 0, `flags_extra` = 0;
+INSERT INTO `creature_template` SELECT * FROM `dnd_tmp_ct`;
+DROP TEMPORARY TABLE `dnd_tmp_ct`;
+INSERT INTO `creature_template_model` (`CreatureID`, `Idx`, `CreatureDisplayID`, `DisplayScale`, `Probability`, `VerifiedBuild`)
+  SELECT 9102013, `Idx`, `CreatureDisplayID`, `DisplayScale`, `Probability`, 0 FROM `creature_template_model` WHERE `CreatureID` = 4944;
+CREATE TEMPORARY TABLE `dnd_tmp_ct` SELECT * FROM `creature_template` WHERE `entry` = 3036;
+UPDATE `dnd_tmp_ct` SET `entry` = 9102014, `name` = 'Talo Mistrunner', `subname` = 'Cenarion Circle', `faction` = 35, `npcflag` = 1,
+  `type` = 7, `gossip_menu_id` = 0, `minlevel` = 5, `maxlevel` = 5, `AIName` = '', `ScriptName` = '', `MovementType` = 0,
+  `lootid` = 0, `mingold` = 0, `maxgold` = 0, `flags_extra` = 0;
+INSERT INTO `creature_template` SELECT * FROM `dnd_tmp_ct`;
+DROP TEMPORARY TABLE `dnd_tmp_ct`;
+INSERT INTO `creature_template_model` (`CreatureID`, `Idx`, `CreatureDisplayID`, `DisplayScale`, `Probability`, `VerifiedBuild`)
+  SELECT 9102014, `Idx`, `CreatureDisplayID`, `DisplayScale`, `Probability`, 0 FROM `creature_template_model` WHERE `CreatureID` = 3036;
+CREATE TEMPORARY TABLE `dnd_tmp_ct` SELECT * FROM `creature_template` WHERE `entry` = 12336;
+UPDATE `dnd_tmp_ct` SET `entry` = 9102015, `name` = 'Brother Aldous Venn', `subname` = 'Argent Dawn', `faction` = 35, `npcflag` = 1,
+  `type` = 7, `gossip_menu_id` = 0, `minlevel` = 5, `maxlevel` = 5, `AIName` = '', `ScriptName` = '', `MovementType` = 0,
+  `lootid` = 0, `mingold` = 0, `maxgold` = 0, `flags_extra` = 0;
+INSERT INTO `creature_template` SELECT * FROM `dnd_tmp_ct`;
+DROP TEMPORARY TABLE `dnd_tmp_ct`;
+INSERT INTO `creature_template_model` (`CreatureID`, `Idx`, `CreatureDisplayID`, `DisplayScale`, `Probability`, `VerifiedBuild`)
+  SELECT 9102015, `Idx`, `CreatureDisplayID`, `DisplayScale`, `Probability`, 0 FROM `creature_template_model` WHERE `CreatureID` = 12336;
+CREATE TEMPORARY TABLE `dnd_tmp_ct` SELECT * FROM `creature_template` WHERE `entry` = 3497;
+UPDATE `dnd_tmp_ct` SET `entry` = 9102016, `name` = 'Fizzlecog Brightwire', `subname` = 'Steamwheedle Cartel', `faction` = 35, `npcflag` = 1,
+  `type` = 7, `gossip_menu_id` = 0, `minlevel` = 5, `maxlevel` = 5, `AIName` = '', `ScriptName` = '', `MovementType` = 0,
+  `lootid` = 0, `mingold` = 0, `maxgold` = 0, `flags_extra` = 0;
+INSERT INTO `creature_template` SELECT * FROM `dnd_tmp_ct`;
+DROP TEMPORARY TABLE `dnd_tmp_ct`;
+INSERT INTO `creature_template_model` (`CreatureID`, `Idx`, `CreatureDisplayID`, `DisplayScale`, `Probability`, `VerifiedBuild`)
+  SELECT 9102016, `Idx`, `CreatureDisplayID`, `DisplayScale`, `Probability`, 0 FROM `creature_template_model` WHERE `CreatureID` = 3497;
 
 -- each capital's graveyard: a death there is raised there (Brother Marrow beside it), not in the Horde lands outside
 DELETE FROM `graveyard_zone` WHERE `GhostZone` IN (1497,1638,1637) AND `Faction` <> 67;
@@ -204,6 +285,12 @@ INSERT INTO `creature` (`guid`, `id`, `map`, `spawnMask`, `phaseMask`, `equipmen
 (9003002, 9102002, 0, 1, 1, 0, 1786.9, 132.6, -63.76, 5.85, 300, 0, 0, 0),
 (9003003, 9102003, 1, 1, 1, 0, -1258.3, 20.2, 128.3, 1.6, 300, 0, 0, 0),
 (9003004, 9102004, 1, 1, 1, 0, 1627.2, -4376.1, 12.2, 2.3, 300, 0, 0, 0),
+(9003021, 9102011, 0, 1, 1, 0, 1783.4, 136.0, -63.76, 5.6, 300, 0, 0, 0),
+(9003022, 9102012, 0, 1, 1, 0, 1795.6, 121.2, -63.76, 2.2, 300, 0, 0, 0),
+(9003023, 9102013, 1, 1, 1, 0, -1261.6, 23.6, 128.3, 0.8, 300, 0, 0, 0),
+(9003024, 9102014, 1, 1, 1, 0, -1250.2, 21.4, 128.3, 2.4, 300, 0, 0, 0),
+(9003025, 9102015, 1, 1, 1, 0, 1623.4, -4380.0, 12.2, 1.6, 300, 0, 0, 0),
+(9003026, 9102016, 1, 1, 1, 0, 1631.0, -4372.4, 12.2, 3.6, 300, 0, 0, 0),
 (9003051, 6491, 0, 1, 1, 0, 1800.1, 124.8, -63.76, 2.58, 300, 0, 0, 0),
 (9003052, 6491, 1, 1, 1, 0, -1253.0, 25.0, 128.3, 3.3, 300, 0, 0, 0),
 (9003053, 6491, 1, 1, 1, 0, 1632.0, -4382.0, 12.2, 2.3, 300, 0, 0, 0);

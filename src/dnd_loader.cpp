@@ -31,6 +31,7 @@
 #include "StringFormat.h"
 #include "UnitScript.h"
 #include "WorldScript.h"
+#include "WorldSessionMgr.h"
 #include <unordered_set>
 
 using namespace Acore::ChatCommands;
@@ -66,6 +67,8 @@ namespace Dnd
             JigMessage(p, msg.substr(4));
         else if (msg.rfind("aoe^", 0) == 0)
             AoePreview(p, msg.substr(4));
+        else if (msg == "inspect")
+            Inspect(p);
         else if (msg == "journal")
         {
             PushJournal(p);
@@ -132,6 +135,7 @@ public:
         LoadTreatProgress(p);
         LoadTownProgress(p);
         CreditAbsent(p);                     // encounters the story took away while they were gone
+        CreditStages(p);                     // and the quests' stages done meanwhile: their XP
         PushJournal(p);
         PushChronicle(p);
         p->UpdateObjectVisibility();         // treats already claimed: their tells go (DndTreats.cpp)
@@ -158,6 +162,7 @@ public:
         ForgetTreats(p->GetGUID());
         ForgetTavern(p->GetGUID());
         ForgetWeather(p->GetGUID());
+        ForgetStagesPaid(p->GetGUID());
     }
 
     void OnPlayerJustDied(Player* p) override
@@ -203,6 +208,7 @@ public:
     {
         UpdateGate(p, diff);
         UpdateWeatherAura(p, diff);
+        UpdatePlaces(p, diff);
         UpdateFood(p, diff);
         UpdateDialogue(p, diff);
         UpdateTreats(p, diff);
@@ -481,9 +487,46 @@ public:
             { "fightdump", HandleFightDump, rbac::RBAC_PERM_COMMAND_DEBUG, Console::Yes },
             { "treatsback", HandleTreatsBack, rbac::RBAC_PERM_COMMAND_DEBUG, Console::Yes },
             { "jig", HandleJig, rbac::RBAC_PERM_COMMAND_DEBUG, Console::No },
+            { "party", HandleParty, rbac::RBAC_PERM_COMMAND_DEBUG, Console::Yes },
+            { "difficulty", HandleDifficulty, rbac::RBAC_PERM_COMMAND_DEBUG, Console::Yes },
         };
         static ChatCommandTable root = { { "dnd", dndTable } };
         return root;
+    }
+
+    // .dnd party [1-4]: the party every fight is tuned for - shown, or set (saved; fights that start from now on use it,
+    // and a running fight is worked out again when someone joins it). tools/hostctl.py and the control panel use it.
+    static bool HandleParty(ChatHandler* handler, Optional<uint32> players)
+    {
+        if (players)
+        {
+            if (*players < 1 || *players > 4)
+            {
+                handler->SendSysMessage("mod-dnd: a party of 1 to 4.");
+                return false;
+            }
+            SetPartySetting(int(*players));
+            std::string line = Acore::StringFormat("|cffffd100Fights are now tuned for a party of {}.|r", *players);
+            sWorldSessionMgr->DoForAllOnlinePlayers([&](Player* p) { Dnd::Log(p, line); });
+        }
+        handler->PSendSysMessage("mod-dnd: fights are tuned for a party of {}.", TunedPartySize());
+        return true;
+    }
+
+    // .dnd difficulty [hp%] [dc%]: creatures' hit points and encounters' talk-check DCs, in percent of what's written -
+    // shown, or set (saved; a fight starting from now on, and the next check, use it). The control panel uses it.
+    static bool HandleDifficulty(ChatHandler* handler, Optional<uint32> hpPct, Optional<uint32> dcPct)
+    {
+        if (hpPct)
+        {
+            SetDifficulty(int(*hpPct), dcPct ? int(*dcPct) : DifficultyDcPct());
+            std::string line = Acore::StringFormat("|cffffd100Difficulty: creatures' hit points {}%, talk checks {}%.|r",
+                DifficultyHpPct(), DifficultyDcPct());
+            sWorldSessionMgr->DoForAllOnlinePlayers([&](Player* p) { Dnd::Log(p, line); });
+        }
+        handler->PSendSysMessage("mod-dnd: difficulty - creatures' hit points {}%, talk checks {}% (100: as written).",
+            DifficultyHpPct(), DifficultyDcPct());
+        return true;
     }
 
     static bool HandleReload(ChatHandler* handler)
