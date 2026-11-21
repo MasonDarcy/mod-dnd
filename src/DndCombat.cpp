@@ -1174,11 +1174,18 @@ namespace Dnd
         std::string rollText;
         Combatant c = MakeCombatant(p, rollText);
         ObjectGuid curGuid = e.Current() ? e.Current()->guid : ObjectGuid::Empty;
+        // back in a fight they left (fled, fell, logged out): their old place in the order goes - one entry per player,
+        // or Find() would keep answering with the old, gone one, and leaving again would strand the new one in the order
+        // with nobody to take its turns
+        e.order.erase(std::remove_if(e.order.begin(), e.order.end(), [&](Combatant const& o) { return o.guid == p->GetGUID(); }),
+            e.order.end());
         e.order.push_back(c);
         SortOrder(e);
         for (std::size_t i = 0; i < e.order.size(); ++i)
             if (e.order[i].guid == curGuid)
-                e.cur = int(i);
+                e.cur = int(i);                  // (their own old entry was current: this one is, and the turn moves on)
+        if (e.cur >= int(e.order.size()))
+            e.cur = int(e.order.size()) - 1;
         sUnitEncounter[p->GetGUID()] = e.id;
         StopSneaking(p, "");
         SetRooted(p, true);
@@ -2638,11 +2645,15 @@ namespace Dnd
         EndConcentration(p, " - they left the fight");
         ReleaseBossUnits(p);
         Combatant* c = e->Find(p->GetGUID());
-        c->gone = true;
+        if (!c)
+            return;
+        bool wasCurrent = e->Current() && e->Current()->guid == p->GetGUID();
+        for (Combatant& o : e->order)
+            if (o.guid == p->GetGUID())
+                o.gone = true;                   // (every entry of theirs: none left in the order to wait on)
         sUnitEncounter.erase(p->GetGUID());
         SetRooted(p, false);
         Broadcast(*e, Acore::StringFormat("{} has left the fight.", c->name));
-        bool wasCurrent = e->Current() == c;
         if (CheckEnd(*e))
             return;
         ScaleForParty(*e);
@@ -3147,7 +3158,8 @@ namespace Dnd
             switch (e.phase)
             {
                 case Encounter::PHASE_WAIT_PLAYER:
-                    if (!u || !u->IsAlive() || c->gone)
+                    // (a player no longer counted in this fight - fled, fell, logged out - is never waited on)
+                    if (!u || !u->IsAlive() || c->gone || EncounterOf(c->guid) != &e)
                     {
                         e.phase = Encounter::PHASE_NEXT;
                         e.timer = 300;

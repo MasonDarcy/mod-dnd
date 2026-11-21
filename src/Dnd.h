@@ -400,6 +400,9 @@ namespace Dnd
     std::vector<EncounterDef const*> AllEncounters();   // by id
     void LoadWorldData();
     void CheckSpawns(ChatHandler* handler, bool fix);   // DndPlacement.cpp
+    void ReviewMessage(Player* p, std::string const& msg);   // the placement review (DndPlacement.cpp)
+    bool IsReviewing(Player* p);
+    void ForgetReview(Player* p);
     void ProbeGate(ChatHandler* handler, uint32 mapId, float x1, float y1, float z1, float x2, float y2, float z2);
 
     // ---------------------------------------------------------------- zones and progression (DndProgress.cpp)
@@ -825,6 +828,12 @@ namespace Dnd
     // magic item effects (DndRules.cpp; world dnd_item_effect, from MAGIC in tools/make_treats_sql.py), summed over what
     // a player has equipped
     void LoadItemEffects();
+    // throwing what you carry (DndSpells.cpp): the throw bar's list (TL^...), a throw ("main" or an item entry), a glint
+    // picked up
+    void LoadThrowables();
+    void PushThrowables(Player* p);
+    void ThrowFromBag(Player* p, std::string const& what);
+    void PickUpThrown(Player* p, GameObject* go);
     int ItemSaveBonus(Player* p, Ability a);
     int ItemSkillBonus(Player* p, std::string const& skill);
     bool ItemSkillAdvantage(Player* p, std::string const& skill);

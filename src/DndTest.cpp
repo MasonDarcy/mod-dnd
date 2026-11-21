@@ -69,6 +69,7 @@ namespace
     {
         std::vector<ObjectGuid> bots, mobs;
         std::map<std::string, float> v;          // values carried from one step to the next
+        std::map<std::string, std::string> strs; // (and strings)
         std::vector<std::string> fails;
         int checks = 0;
     };
@@ -9985,6 +9986,79 @@ namespace
                 StoryTestClearQuests();
             });
         });
+        add("review.the_host_walks_the_groups_without_starting_anything", [=](Script& s)
+        {
+            // the placement review (DndPlacement.cpp): refused to a player; for a GM account, GM mode on, sent in sight of
+            // the first group of the walk (Coldridge's first) - which neither aggros nor talks - a note kept, and GM mode
+            // off again when it stops
+            BotOpt o{ FIGHTER, 1 };
+            o.at = true;
+            o.map = 0;
+            o.x = -6250.0f;
+            o.y = 330.0f;
+            o.z = 0.f;
+            AddBot(s, o);
+            s.Wait(1500);
+            Act(s, [](Ctx& c)
+            {
+                Player* p = Bot(c);
+                ReviewMessage(p, "start");
+                Check(c, !IsReviewing(p) && SawBy(p, "for the host"), "a player's account can't start it");
+                if (QueryResult r = CharacterDatabase.Query("SELECT verdict, note FROM dnd_placement_review WHERE encounter_id = 1"))
+                {
+                    c.v["had"] = 1;
+                    c.strs["verdict"] = r->Fetch()[0].Get<std::string>();
+                    c.strs["note"] = r->Fetch()[1].Get<std::string>();
+                }
+                p->GetSession()->SetSecurity(SEC_GAMEMASTER);
+                ReviewMessage(p, "start^first");
+                Check(c, IsReviewing(p) && p->IsGameMaster(), "a GM's walk starts, in GM mode");
+                Check(c, SawBy(p, "RV^1^"), "the panel hears of the first group");
+                EncounterDef const* def = GetEncounterDef(1);
+                CreatureData const* lead = def ? sObjectMgr->GetCreatureData(def->spawns.front()) : nullptr;
+                Check(c, lead && p->IsBeingTeleportedNear(), "sent somewhere near");
+                if (lead)
+                {
+                    // 12 m from the group's middle (7, or the leader's own spot, when nothing at 12 is open)
+                    float cx = 0.f, cy = 0.f;
+                    for (uint32 g : def->spawns)
+                        if (CreatureData const* d = sObjectMgr->GetCreatureData(g))
+                        {
+                            cx += d->posX / float(def->spawns.size());
+                            cy += d->posY / float(def->spawns.size());
+                        }
+                    WorldLocation const& to = p->GetTeleportDest();
+                    float d = std::hypot(to.GetPositionX() - cx, to.GetPositionY() - cy);
+                    Check(c, d <= 12.5f, Acore::StringFormat("within sight of the group ({:.1f} m from its middle)", d));
+                }
+                AckTeleport(p);
+            });
+            s.Wait(1500);
+            Act(s, [](Ctx& c)
+            {
+                Player* p = Bot(c);
+                Check(c, !InCombat(p) && !InDialogue(p), "nothing aggros, nobody starts talking");
+                ReviewMessage(p, "note^a test note");
+                QueryResult r = CharacterDatabase.Query("SELECT verdict, note FROM dnd_placement_review WHERE encounter_id = 1");
+                Check(c, r && r->Fetch()[0].Get<std::string>() == "note" && r->Fetch()[1].Get<std::string>() == "a test note",
+                    "the note is kept");
+                Check(c, SawBy(p, "RV^2^"), "and the walk goes on to the second group");
+                AckTeleport(p);
+                ReviewMessage(p, "stop");
+                Check(c, !IsReviewing(p) && !p->IsGameMaster() && SawBy(p, "RV^off"), "stopped: GM mode off again");
+                p->GetSession()->SetSecurity(SEC_PLAYER);
+                // (the realm's own mark on that group, as it was)
+                if (c.v["had"])
+                {
+                    std::string v = c.strs["verdict"], n = c.strs["note"];
+                    CharacterDatabase.EscapeString(n);
+                    CharacterDatabase.DirectExecute(Acore::StringFormat("REPLACE INTO dnd_placement_review (encounter_id, verdict, "
+                        "note) VALUES (1, '{}', '{}')", v, n));
+                }
+                else
+                    CharacterDatabase.DirectExecute("DELETE FROM dnd_placement_review WHERE encounter_id = 1");
+            });
+        });
         add("inspect.what_you_can_tell_follows_the_check", [=](Script& s)
         {
             // a humanoid worth no XP: DC 10. Every ability 3 (-4; History or Perception at best -2 with proficiency):
@@ -10603,6 +10677,145 @@ namespace
                 MoveBotTo(a, Mob(c)->GetPositionX() - 10.f, Mob(c)->GetPositionY());   // back within the join range
                 Check(c, !InCombat(a), "walking back near doesn't drag the fighter in again");
             });
+        });
+        // throwing from the bags (DndSpells.cpp ThrowFromBag): junk is an improvised weapon - its dice and Strength, no
+        // proficiency - an Action; what doesn't break lands by the target, to be picked up again
+        add("throw.a_rock_hits_lands_at_its_feet_and_is_picked_up", [=](Script& s)
+        {
+            AddBot(s, { FIGHTER, 1 });
+            Act(s, [](Ctx& c) { Bot(c)->DestroyItemCount(5741, 99, true); Bot(c)->AddItem(5741, 2); });
+            AddMob(s, { 4.f, 0.f });
+            StartFight(s);
+            Rig(s, { 15, 15 }, 3);
+            Act(s, [](Ctx& c)
+            {
+                Player* p = Bot(c);
+                p->SetSelection(Mob(c)->GetGUID());
+                Remember(c);
+                ThrowFromBag(p, "5741");
+                Check(c, p->GetItemCount(5741) == 1, "the rock has left the bags");
+                Check(c, BotC(c)->actionUsed, "it took the Action");
+                CheckEq(c, double(Dropped(c, 0)), double(3 + AbilityMod(p, STR)), "1d4 (3) + Strength, no proficiency");
+                GameObject* go = p->FindNearestGameObject(9100191, 30.f);
+                Check(c, go && go->GetExactDist2d(Mob(c)) <= 2.f, "a hit: it lies at the creature's feet");
+                if (go)
+                {
+                    PickUpThrown(p, go);
+                    Check(c, p->GetItemCount(5741) == 2, "picked up again");
+                }
+                ThrowFromBag(p, "5741");
+                Check(c, p->GetItemCount(5741) == 2 && SawBy(p, "no Action left"), "the next throw waits for an Action");
+            });
+        });
+        add("throw.too_far_is_refused_and_long_range_is_at_disadvantage", [=](Script& s)
+        {
+            AddBot(s, { FIGHTER, 1 });
+            Act(s, [](Ctx& c) { Bot(c)->DestroyItemCount(5741, 99, true); Bot(c)->AddItem(5741, 3); });
+            AddMob(s, { 12.f, 0.f });
+            AddMob(s, { 25.f, 3.f });
+            StartFight(s);
+            Rig(s, { 15, 15 }, 3);
+            Act(s, [](Ctx& c)
+            {
+                Player* p = Bot(c);
+                p->SetSelection(Mob(c, 1)->GetGUID());
+                ThrowFromBag(p, "5741");
+                Check(c, p->GetItemCount(5741) == 3 && !BotC(c)->actionUsed && SawBy(p, "Too far"),
+                    "25 m: past a rock's 18 m - refused, nothing spent");
+                p->SetSelection(Mob(c)->GetGUID());
+                ThrowFromBag(p, "5741");
+                Check(c, p->GetItemCount(5741) == 2 && Saw("long range: disadvantage"), "12 m: past its 6 m, at disadvantage");
+            });
+        });
+        add("throw.a_bottle_breaks_and_a_net_restrains", [=](Script& s)
+        {
+            AddBot(s, { FIGHTER, 1 });
+            Act(s, [](Ctx& c) { Bot(c)->AddItem(45195, 1); Bot(c)->AddItem(33846, 1); });
+            AddMob(s, { 4.f, 0.f });
+            AddMob(s, { 4.f, 4.f });
+            StartFight(s);
+            Rig(s, { 15, 15, 15, 15, 15, 15 }, 3);
+            Act(s, [](Ctx& c)
+            {
+                Player* p = Bot(c);
+                Remember(c);
+                p->SetSelection(Mob(c)->GetGUID());
+                ThrowFromBag(p, "45195");
+                Check(c, p->GetItemCount(45195) == 0 && Saw("breaks") && !p->FindNearestGameObject(9100191, 30.f),
+                    "the bottle breaks: nothing to pick up");
+                BotC(c)->actionUsed = false;                    // (a second Action, for the test)
+                p->SetSelection(Mob(c, 1)->GetGUID());
+                ThrowFromBag(p, "33846");
+                Combatant* tc = CombatantOf(Mob(c, 1)->GetGUID());
+                Check(c, tc && tc->restrained, "the net: Restrained");
+                CheckEq(c, double(Dropped(c, 1)), 0.0, "and no damage");
+                Check(c, p->FindNearestGameObject(9100191, 30.f) != nullptr, "the net can be picked up again");
+            });
+        });
+        add("throw.a_spare_dagger_is_a_weapon_and_the_list_has_it", [=](Script& s)
+        {
+            AddBot(s, { FIGHTER, 1 });
+            Act(s, [](Ctx& c) { Bot(c)->DestroyItemCount(2139, 99, true); Bot(c)->AddItem(2139, 1); Bot(c)->AddItem(5741, 1); });
+            AddMob(s, { 4.f, 0.f });
+            StartFight(s);
+            Rig(s, { 15, 15 }, 4);
+            Act(s, [](Ctx& c)
+            {
+                Player* p = Bot(c);
+                ClearMsgs();
+                PushThrowables(p);
+                Check(c, SawBy(p, "TL^") && SawBy(p, "2139:1:w:") && SawBy(p, "5741:1:j:1d4:Bludgeoning:6:18:0:"),
+                    "the throw bar's list: the dagger (a weapon) and the rock (junk)");
+                p->SetSelection(Mob(c)->GetGUID());
+                Remember(c);
+                ThrowFromBag(p, "2139");
+                int mod = std::max(AbilityMod(p, STR), AbilityMod(p, DEX));
+                CheckEq(c, double(Dropped(c, 0)), double(4 + mod), "a dagger's 1d4 (4) + the better of STR and DEX (finesse)");
+                Check(c, p->GetItemCount(2139) == 0 && p->FindNearestGameObject(9100191, 30.f), "thrown, and lying there to pick up");
+            });
+        });
+        add("flee.fled_back_in_and_gone_again_the_party_is_not_left_waiting", [=](Script& s)
+        {
+            // a player who flees (or falls, or logs out) and comes back into the same fight has one place in the order;
+            // leaving again takes them out of it for good - the others' turns keep coming (it once left a second entry
+            // behind, and the fight waited on it for ever)
+            AddBot(s, { FIGHTER, 1 });
+            MobOpt stuck{ 2.f, 0.f };
+            stuck.st.speed = 0.f;
+            AddMob(s, stuck);
+            StartFight(s);
+            Act(s, [](Ctx& c)
+            {
+                Player* a = Bot(c);
+                Player* b = AddBotAt(c, WIZ, 1, a->GetPositionX() - 6.f, a->GetPositionY());
+                OnPlayerMoved(b, b->GetPosition());
+                a->Relocate(a->GetPositionX() - 24.f, a->GetPositionY(), Ground(a->GetMap(), a->GetPositionX() - 24.f, a->GetPositionY()));
+                a->UpdatePositionData();
+                CastAs(c, 0, SPELL_FLEE, a);
+            });
+            s.Wait(800);
+            Act(s, [](Ctx& c)
+            {
+                Player* a = Bot(c);
+                Check(c, !InCombat(a), "the fighter fled");
+                GrantGrace(a, 0);                                   // (the moment's grace after fleeing, over)
+                Check(c, JoinFightOf(a, Mob(c)), "and comes back in on purpose");
+                Encounter* e = EncounterOf(Mob(c)->GetGUID());
+                int places = 0;
+                for (Combatant const& o : e->order)
+                    places += o.guid == a->GetGUID();
+                CheckEq(c, double(places), 1.0, "one place in the order, not two");
+                Combatant* me = CombatantOf(a->GetGUID());
+                Check(c, me && !me->gone, "and it's the live one");
+                OnPlayerLeft(a);                                    // gone again (what logging out does)
+                for (Combatant const& o : e->order)
+                    if (o.guid == a->GetGUID())
+                        Check(c, o.gone, "nothing of theirs left in the order to wait on");
+            });
+            s.Until([](Ctx& c) { return IsTurnOf(Bot(c, 1)); }, "the wizard's turn", 30000);
+            Act(s, [](Ctx& c) { EndTurn(Bot(c, 1)); });
+            s.Until([](Ctx& c) { return !IsTurnOf(Bot(c, 1)); }, "the turn to pass", 3000);
+            s.Until([](Ctx& c) { return IsTurnOf(Bot(c, 1)); }, "a whole round on, the wizard's turn again", 30000);
         });
         add("wipe.nobody_left_standing_is_a_reload", [=](Script& s)
         {

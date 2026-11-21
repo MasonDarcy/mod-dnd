@@ -69,6 +69,12 @@ namespace Dnd
             AoePreview(p, msg.substr(4));
         else if (msg == "inspect")
             Inspect(p);
+        else if (msg == "throwlist")
+            PushThrowables(p);
+        else if (msg.rfind("throw^", 0) == 0)
+            ThrowFromBag(p, msg.substr(6));
+        else if (msg.rfind("review^", 0) == 0)
+            ReviewMessage(p, msg.substr(7));
         else if (msg == "journal")
         {
             PushJournal(p);
@@ -149,6 +155,7 @@ public:
     void OnPlayerLogout(Player* p) override
     {
         ForgetJig(p);                            // (the spell jig's borrowed build goes back before anything is saved)
+        ForgetReview(p);                         // (out of GM mode before anything is saved)
         AoePreview(p, "");
         ForgetAoePreview(p->GetGUID());
         ForgetDowned(p->GetGUID());
@@ -481,6 +488,7 @@ public:
             { "gatefit", HandleGateFit, rbac::RBAC_PERM_COMMAND_DEBUG, Console::Yes },
             { "level", HandleLevel, rbac::RBAC_PERM_COMMAND_DEBUG, Console::No },
             { "tour", HandleTour, rbac::RBAC_PERM_COMMAND_DEBUG, Console::No },
+            { "review", HandleReview, rbac::RBAC_PERM_COMMAND_DEBUG, Console::No },
             { "selftest", HandleSelfTest, rbac::RBAC_PERM_COMMAND_DEBUG, Console::Yes },
             { "weather", HandleWeather, rbac::RBAC_PERM_COMMAND_DEBUG, Console::No },
             { "whereis", HandleWhereIs, rbac::RBAC_PERM_COMMAND_DEBUG, Console::Yes },
@@ -677,6 +685,24 @@ public:
     static bool HandleSpawnCheck(ChatHandler* handler, Optional<std::string> arg)
     {
         CheckSpawns(handler, arg && *arg == "fix");
+        return true;
+    }
+
+    // the placement review: .dnd review [first|next|prev|good|note <text>|stop] (the addon's panel does the same)
+    static bool HandleReview(ChatHandler* handler, Tail args)
+    {
+        Player* p = handler->GetPlayer();
+        if (!p)
+            return false;
+        std::string a(args);
+        if (a.empty())
+            a = "start";
+        else if (a == "first")
+            a = "start^first";
+        else if (a.rfind("note ", 0) == 0)
+            a = "note^" + a.substr(5);
+        Send(p, "RV^open");
+        ReviewMessage(p, a);
         return true;
     }
 

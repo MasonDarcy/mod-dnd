@@ -10,6 +10,9 @@
 #include "Dnd.h"
 
 #include "Creature.h"
+#include "GameObject.h"
+#include "GameObjectScript.h"
+#include "Map.h"
 #include "GameTime.h"
 #include "Bag.h"
 #include "Item.h"
@@ -417,6 +420,7 @@ namespace Dnd
         return c && c->concentration == spell;
     }
 
+    static bool sLongRange = false;          // a throw past its normal range: disadvantage (ThrowFromBag)
     static int AttackAdv(Unit* attacker, Unit* target, bool melee, std::string& why)
     {
         int adv = 0;
@@ -441,6 +445,11 @@ namespace Dnd
         }
         if (!melee && WeatherRangedDisadvantage(attacker, target, why))
             --adv;
+        if (!melee && sLongRange)
+        {
+            --adv;
+            why += " long range: disadvantage;";
+        }
         if (!melee && HostileAdjacent(attacker))
         {
             if (sPointBlank)
@@ -1201,11 +1210,12 @@ namespace Dnd
         Why(sDmgWhy, names[w.ability], mod);
     }
 
+    static Item* sWeaponItem = nullptr;      // a weapon thrown from the bags: PlayerWeapon reads it instead of the slot
     static WeaponInfo PlayerWeapon(Player* p, uint8 slot = EQUIPMENT_SLOT_MAINHAND)
     {
         WeaponInfo w{ Dice::Parse("1"), DMG_BLUDGEONING, STR, true, "Unarmed Strike" };
         w.unarmed = true;
-        Item* item = sForceUnarmed ? nullptr : p->GetItemByPos(INVENTORY_SLOT_BAG_0, slot);
+        Item* item = sForceUnarmed ? nullptr : (sWeaponItem ? sWeaponItem : p->GetItemByPos(INVENTORY_SLOT_BAG_0, slot));
         if (!item)
         {
             MartialArts(p, w, 0);
@@ -1548,6 +1558,386 @@ namespace Dnd
         if (Encounter* e = EncounterOf(target->GetGUID()))
             PushOrder(*e);
     }
+
+
+    // ---------------------------------------------------------------- throwing what you carry (the addon's throw bar)
+    // Anything throwable in your bags, at your target, as your Action (an Attack action: Extra Attack throws again):
+    //   - a weapon made for throwing (dagger, handaxe, javelin, spear, light hammer, darts): its own dice, ability,
+    //     proficiency and magic, like Throw; Sneak Attack with a dagger
+    //   - junk (dnd_throwable, tools/throwables.py): an improvised weapon - its dice and Strength, proficient only with
+    //     Tavern Brawler (which adds Strength again) - and maybe an effect on a hit: poisoned, blinded to your next turn,
+    //     netted (restrained), knocked prone (DC 10 saves)
+    //   - a grenade: cast at the target's feet, the item used up as if clicked
+    // Normal range, or out to long range at disadvantage. What doesn't break lands at the target's feet on a hit, a few
+    // metres past it on a miss: a glint anyone can click to pick it up (DndSpells.cpp go_dnd_thrown). Your main-hand
+    // weapon is still Throw's (it comes back to hand).
+    struct JunkDef { std::string name; Dice dice; DmgType type = DMG_BLUDGEONING; float range = 6.f, longRange = 18.f; int breaks = 0;
+        std::string effect; };
+    static std::unordered_map<uint32, JunkDef> sJunk;
+    static uint32 const THROWN_ENTRY = 9100191;      // tools/throwables.py: the glint where something thrown lies
+    struct Thrown { uint32 item = 0; ObjectGuid by; };
+    static std::unordered_map<ObjectGuid, Thrown> sThrown;   // glint -> what lies there
+
+    void LoadThrowables()
+    {
+        sJunk.clear();
+        if (QueryResult r = WorldDatabase.Query("SELECT item, name, dice, dmg_type, range_m, long_m, breaks, effect FROM dnd_throwable"))
+            do
+            {
+                Field* f = r->Fetch();
+                JunkDef d;
+                d.name = f[1].Get<std::string>();
+                d.dice = Dice::Parse(f[2].Get<std::string>());
+                d.type = ParseDmgType(f[3].Get<std::string>());
+                d.range = f[4].Get<float>();
+                d.longRange = f[5].Get<float>();
+                d.breaks = f[6].Get<int32>();
+                d.effect = f[7].Get<std::string>();
+                sJunk[f[0].Get<uint32>()] = d;
+            } while (r->NextRow());
+        LOG_INFO("module", "mod-dnd: {} kinds of junk to throw", sJunk.size());
+    }
+
+    // a weapon template made for throwing (by its type, or its name: WoW's types are too coarse) - its range in metres
+    static bool ThrowableTemplate(ItemTemplate const* t, float* range = nullptr, float* longRange = nullptr)
+    {
+        if (!t || t->Class != ITEM_CLASS_WEAPON)
+            return false;
+        bool ok = t->SubClass == ITEM_SUBCLASS_WEAPON_DAGGER || t->SubClass == ITEM_SUBCLASS_WEAPON_THROWN;
+        for (char const* name : { "Handaxe", "Hand Axe", "Hatchet", "Javelin", "Spear", "Light Hammer", "Throwing", "Dart" })
+            if (t->Name1.find(name) != std::string::npos)
+                ok = true;
+        bool javelin = t->Name1.find("Javelin") != std::string::npos;
+        if (range)
+            *range = javelin ? 9.f : 6.f;          // 5e: a javelin 30/120 ft, the rest 20/60
+        if (longRange)
+            *longRange = javelin ? 36.f : 18.f;
+        return ok;
+    }
+
+    static uint32 GrenadeSpellOf(ItemTemplate const* t)
+    {
+        for (auto const& s : t->Spells)
+            if (s.SpellId > 0 && IsGrenade(uint32(s.SpellId)))
+                return uint32(s.SpellId);
+        return 0;
+    }
+
+    // the throw bar's contents: TL^<entry>:<count>:<kind>:<dice>:<type>:<range>:<long>:<breaks>:<effect>^... (kind w weapon,
+    // j junk, g grenade; m your main hand, which Throw takes), split over several messages if long; TL alone: nothing
+    void PushThrowables(Player* p)
+    {
+        std::map<uint32, uint32> have;
+        auto look = [&](Item* it)
+        {
+            if (!it)
+                return;
+            ItemTemplate const* t = it->GetTemplate();
+            if (sJunk.count(t->ItemId) || ThrowableTemplate(t) || GrenadeSpellOf(t))
+                have[t->ItemId] += it->GetCount();
+        };
+        for (uint8 s = INVENTORY_SLOT_ITEM_START; s < INVENTORY_SLOT_ITEM_END; ++s)
+            look(p->GetItemByPos(INVENTORY_SLOT_BAG_0, s));
+        for (uint8 b = INVENTORY_SLOT_BAG_START; b < INVENTORY_SLOT_BAG_END; ++b)
+            if (Bag* bag = p->GetBagByPos(b))
+                for (uint32 s = 0; s < bag->GetBagSize(); ++s)
+                    look(bag->GetItemByPos(uint8(s)));
+        std::vector<std::string> parts;
+        if (ThrowableWeapon(p))
+            if (Item* main = p->GetItemByPos(INVENTORY_SLOT_BAG_0, EQUIPMENT_SLOT_MAINHAND))
+            {
+                float r = 6.f, l = 18.f;
+                ThrowableTemplate(main->GetTemplate(), &r, &l);
+                parts.push_back(Acore::StringFormat("{}:1:m:::{:.0f}:{:.0f}:0:", main->GetEntry(), r, l));
+            }
+        for (auto const& [entry, count] : have)
+        {
+            ItemTemplate const* t = sObjectMgr->GetItemTemplate(entry);
+            if (auto j = sJunk.find(entry); j != sJunk.end())
+                parts.push_back(Acore::StringFormat("{}:{}:j:{}:{}:{:.0f}:{:.0f}:{}:{}", entry, count, j->second.dice.Str(),
+                    DmgTypeNames[j->second.type], j->second.range, j->second.longRange, j->second.breaks, j->second.effect));
+            else if (float r = 6.f, l = 18.f; ThrowableTemplate(t, &r, &l))
+            {
+                int n = std::max(1, int(t->Damage[0].DamageMin));
+                int sides = std::max(1, int(t->Damage[0].DamageMax) / n);
+                parts.push_back(Acore::StringFormat("{}:{}:w:{}d{}::{:.0f}:{:.0f}:0:", entry, count, n, sides, r, l));
+            }
+            else
+                parts.push_back(Acore::StringFormat("{}:{}:g:::18:18:100:", entry, count));
+        }
+        std::string msg = "TL";
+        for (std::string const& part : parts)
+        {
+            if (msg.size() + part.size() > 240)
+            {
+                Send(p, msg + "^more");
+                msg = "TL+";
+            }
+            msg += "^" + part;
+        }
+        Send(p, msg);
+    }
+
+    static Item* FirstItem(Player* p, uint32 entry)
+    {
+        for (uint8 s = INVENTORY_SLOT_ITEM_START; s < INVENTORY_SLOT_ITEM_END; ++s)
+            if (Item* it = p->GetItemByPos(INVENTORY_SLOT_BAG_0, s); it && it->GetEntry() == entry)
+                return it;
+        for (uint8 b = INVENTORY_SLOT_BAG_START; b < INVENTORY_SLOT_BAG_END; ++b)
+            if (Bag* bag = p->GetBagByPos(b))
+                for (uint32 s = 0; s < bag->GetBagSize(); ++s)
+                    if (Item* it = bag->GetItemByPos(uint8(s)); it && it->GetEntry() == entry)
+                        return it;
+        return nullptr;
+    }
+
+    // where it comes down: at the target's feet on a hit, a few metres past it (and a little aside) on a miss
+    static void DropThrown(Player* p, Unit* target, uint32 entry, bool hit, std::string const& name)
+    {
+        float ang = std::atan2(target->GetPositionY() - p->GetPositionY(), target->GetPositionX() - p->GetPositionX());
+        float past = hit ? frand(0.4f, 1.2f) : frand(2.f, 4.5f);
+        float aside = frand(-1.5f, 1.5f) * (hit ? 0.5f : 1.f);
+        float x = target->GetPositionX() + std::cos(ang) * past - std::sin(ang) * aside;
+        float y = target->GetPositionY() + std::sin(ang) * past + std::cos(ang) * aside;
+        float z = target->GetPositionZ();
+        float ground = target->GetMap()->GetHeight(target->GetPhaseMask(), x, y, z + 3.f, true, 10.f);
+        if (ground <= INVALID_HEIGHT || std::fabs(ground - z) > 5.f || target->GetMap()->IsInWater(target->GetPhaseMask(), x, y, ground, 1.8f))
+        {
+            Narrate(p, nullptr, Acore::StringFormat("   The {} is lost - it fell somewhere nobody will find it.", name));
+            return;
+        }
+        if (GameObject* go = p->SummonGameObject(THROWN_ENTRY, x, y, ground + 0.05f, ang, 0, 0, std::sin(ang / 2), std::cos(ang / 2), 1800))
+            sThrown[go->GetGUID()] = { entry, p->GetGUID() };
+        Narrate(p, nullptr, Acore::StringFormat("   The {} lands {} - you can pick it up again.", name,
+            hit ? "at its feet" : Acore::StringFormat("{:.0f} m past it", past)));
+    }
+
+    void ThrowFromBag(Player* p, std::string const& what)
+    {
+        Unit* target = p->GetSelectedUnit();
+        if (!target || target == p || !target->IsAlive() || target->IsPlayer())
+        {
+            Error(p, "Target what you want to hit first.");
+            return;
+        }
+        if (what == "main")
+        {
+            p->CastSpell(target, SPELL_THROW, false);         // the main-hand weapon: Throw, which brings it back
+            return;
+        }
+        uint32 entry = uint32(std::strtoul(what.c_str(), nullptr, 10));
+        Item* item = entry ? FirstItem(p, entry) : nullptr;
+        if (!item)
+        {
+            Error(p, "You aren't carrying that any more.");
+            PushThrowables(p);
+            return;
+        }
+        ItemTemplate const* t = item->GetTemplate();
+        if (uint32 grenade = GrenadeSpellOf(t))
+        {
+            // a grenade: as if clicked, at the target's feet (the spell checks the turn and the Action, and uses it up)
+            p->CastSpell(target->GetPositionX(), target->GetPositionY(), target->GetPositionZ(), grenade, false, item);
+            return;
+        }
+        auto junk = sJunk.find(entry);
+        float range = 6.f, longRange = 18.f;
+        bool weapon = junk == sJunk.end() && ThrowableTemplate(t, &range, &longRange);
+        if (junk == sJunk.end() && !weapon)
+        {
+            Error(p, "That isn't made for throwing.");
+            return;
+        }
+        if (!weapon)
+        {
+            range = junk->second.range;
+            longRange = junk->second.longRange;
+        }
+        if (IsDowned(p))
+        {
+            Error(p, "You're down - you can't act.");
+            return;
+        }
+        if (!InCombat(p))
+        {
+            // out of a fight: a throw at a group starts it (you act on your turn, like anyone joining one)
+            if (Creature* c = target->ToCreature(); c && GetEncounterDefBySpawn(c->GetSpawnId()) && !InCombat(c))
+            {
+                StartEncounter(c, p);
+                Error(p, "The fight starts - throw it when your turn comes.");
+            }
+            else
+                Error(p, "Throwing is for fights: target a creature you're fighting, on your turn.");
+            return;
+        }
+        Encounter* e = EncounterOf(p->GetGUID());
+        if (!e || EncounterOf(target->GetGUID()) != e)
+        {
+            Error(p, "That isn't in your fight.");
+            return;
+        }
+        Combatant* me = CombatantOf(p->GetGUID());
+        bool extra = me && IsTurnOf(p) && me->actionUsed && me->extraAttacks > 0;
+        std::string why;
+        if (!extra && !CanPay(p, COST_ACTION, why))
+        {
+            Error(p, why);
+            return;
+        }
+        float dist = p->GetExactDist(target);
+        if (dist > longRange + target->GetCombatReach())
+        {
+            Error(p, Acore::StringFormat("Too far: {:.0f} m - it carries {:.0f} m at most.", dist, longRange));
+            return;
+        }
+        if (!p->IsWithinLOSInMap(target))
+        {
+            Error(p, "You can't see it from here.");
+            return;
+        }
+        std::string name = weapon ? t->Name1 : junk->second.name;
+        SpellInfo const* spell = sSpellMgr->GetSpellInfo(SPELL_THROW);
+        p->SetFacingToObject(target);
+        p->HandleEmoteCommand(EMOTE_ONESHOT_ATTACK_THROWN);
+        sLongRange = dist > range + target->GetCombatReach();
+        bool hit;
+        if (weapon)
+        {
+            sWeaponItem = item;                  // (PlayerWeapon reads this one, not the main hand)
+            WeaponInfo w = PlayerWeapon(p);
+            sWeaponItem = nullptr;
+            w.thrown = true;
+            int mod = AbilityMod(p, w.ability);
+            int bonus = mod + (w.proficient ? Prof(Level(p)) : 0);
+            WeaponWhy(p, w, mod);
+            w.dice.bonus = mod;
+            if (int magic = MagicOf(t))
+            {
+                bonus += magic;
+                w.dice.bonus += magic;
+                Why(sHitWhy, "magic weapon", magic);
+                Why(sDmgWhy, "magic weapon", magic);
+            }
+            if (HasFeat(p, "Tavern Brawler"))
+            {
+                int str = AbilityMod(p, STR);
+                bonus += str;
+                w.dice.bonus += str;
+                Why(sHitWhy, "Tavern Brawler", str);
+                Why(sDmgWhy, "Tavern Brawler", str);
+            }
+            if (sLongRange)
+                WhyNote(sHitWhy, "long range: disadvantage");
+            sSneakReady = w.finesse && SneakReady(p);
+            hit = AttackRoll(p, target, name + " (thrown)", bonus, w.dice, w.type, spell, false, false);
+            sSneakReady = false;
+        }
+        else
+        {
+            // an improvised weapon: Strength; proficiency (and Strength again) only with Tavern Brawler
+            JunkDef const& j = junk->second;
+            int mod = AbilityMod(p, STR);
+            int bonus = mod;
+            Dice dice = j.dice;
+            dice.bonus += mod;
+            Why(sHitWhy, "STR", mod);
+            Why(sDmgWhy, "STR", mod);
+            if (HasFeat(p, "Tavern Brawler"))
+            {
+                bonus += Prof(Level(p)) + mod;
+                dice.bonus += mod;
+                Why(sHitWhy, "Proficiency (Tavern Brawler)", Prof(Level(p)));
+                Why(sHitWhy, "Tavern Brawler", mod);
+                Why(sDmgWhy, "Tavern Brawler", mod);
+            }
+            else
+                WhyNote(sHitWhy, "improvised: not proficient +0");
+            if (sLongRange)
+                WhyNote(sHitWhy, "long range: disadvantage");
+            if (dice.count == 0)
+                dice.bonus = 0;                  // (a pouch of sand: no damage, only what it does)
+            hit = AttackRoll(p, target, name + " (thrown)", bonus, dice, j.type, spell, false, false);
+            if (hit && target->IsAlive())
+            {
+                Combatant* tc = CombatantOf(target->GetGUID());
+                if (j.effect == "poison" && tc && !SavingThrow(p, target, CON, 10, true, name))
+                {
+                    tc->poisoned = 2;
+                    Narrate(p, target, Acore::StringFormat("   {} is |cff40c040Poisoned|r: disadvantage on attack rolls until the end of "
+                        "its next turn.", Who(target)));
+                }
+                else if (j.effect == "blind" && tc && !SavingThrow(p, target, CON, 10, true, name))
+                {
+                    tc->blinded = true;
+                    tc->blindSave = false;
+                    tc->blindedBy = p->GetGUID();
+                    Narrate(p, target, Acore::StringFormat("   {} is |cffc0c0c0Blinded|r until your next turn: its attacks at "
+                        "disadvantage, attacks on it at advantage.", Who(target)));
+                }
+                else if (j.effect == "net" && tc)
+                {
+                    tc->restrained = true;
+                    tc->restrainedBy = p->GetGUID();
+                    Narrate(p, target, Acore::StringFormat("   {} is tangled in the net: |cffff8000Restrained|r until it tears free.",
+                        Who(target)));
+                }
+                else if (j.effect == "prone" && tc && !SavingThrow(p, target, STR, 10, true, name))
+                    KnockProne(p, target);
+            }
+        }
+        sLongRange = false;
+        // what's thrown has left your hands
+        bool breaks = !weapon && junk->second.breaks > 0 && int(urand(1, 100)) <= junk->second.breaks;
+        p->DestroyItemCount(entry, 1, true);
+        if (breaks)
+            Narrate(p, nullptr, Acore::StringFormat("   The {} breaks.", name));
+        else
+            DropThrown(p, target, entry, hit, name);
+        // the Action (or one of Extra Attack's)
+        if (Combatant* mc = CombatantOf(p->GetGUID()))
+        {
+            if (extra)
+                --mc->extraAttacks;
+            else
+            {
+                Pay(p, COST_ACTION);
+                bool extraAttack = IsFighter(p) || IsClass(p, CLASS_BARBARIAN) || IsClass(p, CLASS_MONK) ||
+                    (IsSubclass(p, "Valor") && Level(p) >= 6);
+                if (extraAttack && Level(p) >= 5)
+                    mc->extraAttacks = 1;
+                if (Held(mc->hastedBy, SPELL_HASTE))
+                    ++mc->extraAttacks;
+            }
+        }
+        PushEconomy(p);
+        PushThrowables(p);
+        if (Encounter* te = EncounterOf(target->GetGUID()))
+            PushOrder(*te);
+    }
+
+    // a glint clicked: whoever clicks it picks it up
+    void PickUpThrown(Player* p, GameObject* go)
+    {
+        auto itr = sThrown.find(go->GetGUID());
+        if (itr == sThrown.end())
+        {
+            go->DespawnOrUnsummon();
+            return;
+        }
+        uint32 item = itr->second.item;
+        sThrown.erase(itr);
+        go->DespawnOrUnsummon();
+        ItemTemplate const* t = sObjectMgr->GetItemTemplate(item);
+        if (!p->AddItem(item, 1))
+        {
+            Error(p, "Your bags are full.");
+            return;
+        }
+        Log(p, Acore::StringFormat("|cffc8b890You pick up the {}.|r", t ? t->Name1 : std::string("thing")));
+        PushThrowables(p);
+    }
+
+    bool IsThrownGlint(GameObject* go) { return go && go->GetEntry() == THROWN_ENTRY; }
 
     // magic gear on a weapon hit: extra dice (bane ones only against their creature type), a condition with a save, and a
     // little healing on a kill
@@ -6193,7 +6583,8 @@ class spell_dnd_generic : public SpellScript
         else if (id == SPELL_OFFHAND_ATTACK && !(me && me->attackedLight))
             why = "Off-hand attack: take the Attack action with your main-hand weapon first.";
         else if (id == SPELL_THROW && !ThrowableWeapon(p))
-            why = "Throw: hold a weapon made for throwing in your main hand (dagger, handaxe, spear, light hammer or javelin).";
+            why = "Throw: hold a weapon made for throwing in your main hand (dagger, handaxe, spear, light hammer or javelin) - "
+                "or open the throw bar (/bg3 throw) for what's in your bags.";
         else if (id == SPELL_RANGED_ATTACK && !p->GetItemByPos(INVENTORY_SLOT_BAG_0, EQUIPMENT_SLOT_RANGED))
             why = "You have no ranged weapon equipped (bow, crossbow, gun or thrown weapon in the ranged slot).";
         else if (a->combatOnly && !fighting)
@@ -6519,8 +6910,23 @@ namespace Dnd
     }
 }
 
+// a glint where something thrown came down: a click picks it up (DndSpells.cpp ThrowFromBag)
+class go_dnd_thrown : public GameObjectScript
+{
+public:
+    go_dnd_thrown() : GameObjectScript("go_dnd_thrown") { }
+
+    bool OnGossipHello(Player* player, GameObject* go) override
+    {
+        if (player && go)
+            Dnd::PickUpThrown(player, go);
+        return true;
+    }
+};
+
 void AddSC_dnd_spells()
 {
+    new go_dnd_thrown();
     RegisterSpellScript(spell_dnd_food);
     RegisterSpellScript(spell_dnd_food_aura);
     RegisterSpellScript(spell_dnd_generic);

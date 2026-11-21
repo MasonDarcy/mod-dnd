@@ -22,6 +22,10 @@
 #include "PathGenerator.h"
 #include "StringFormat.h"
 #include "VMapDefinitions.h"
+#include "Player.h"
+#include "WorldSession.h"
+#include <algorithm>
+#include <unordered_map>
 #include <cmath>
 #include <fstream>
 
@@ -427,5 +431,248 @@ namespace Dnd
             }
         }
         handler->PSendSysMessage("  end at ({:.1f}, {:.1f}, {:.1f})", px, py, pz);
+    }
+
+    // ------------------------------------------------------------------ the placement review (.dnd review, /bg3 review)
+    // A host walks the built world group by group to look at how each encounter stands: every group in level order,
+    // seen from a spot a little way off on open ground, in GM mode so nothing aggros and no conversation opens. Each is
+    // marked good or given a note (characters.dnd_placement_review; `python tools/review_notes.py` lists the notes with
+    // where each group stands). A walk resumes at the first group nobody has marked yet. GM accounts only.
+    // The addon (DnDReview.lua): RV^<n>^<of>^<id>^<name>^<zone>^<level>^<members>^<up>^<verdict>^<note> for each group,
+    // RV^done^<of>^<good>^<notes> at the end, RV^off when it stops.
+    namespace
+    {
+        struct Review
+        {
+            std::vector<uint32> ids;     // the walk: every built encounter, by zone level, zone, id
+            int idx = 0;
+            bool wasGm = false;
+        };
+        std::unordered_map<ObjectGuid, Review> sReviews;
+    }
+
+    static std::vector<uint32> ReviewOrder()
+    {
+        std::vector<EncounterDef const*> all;
+        for (EncounterDef const* d : AllEncounters())
+        {
+            ZoneDef const* z = GetZone(d->zoneId);
+            if (z && z->minLevel < CLOSED_ZONE_LEVEL && !d->spawns.empty())
+                all.push_back(d);
+        }
+        std::stable_sort(all.begin(), all.end(), [](EncounterDef const* a, EncounterDef const* b)
+        {
+            ZoneDef const* za = GetZone(a->zoneId);
+            ZoneDef const* zb = GetZone(b->zoneId);
+            if (za->minLevel != zb->minLevel)
+                return za->minLevel < zb->minLevel;
+            if (a->zoneId != b->zoneId)
+                return a->zoneId < b->zoneId;
+            return a->id < b->id;
+        });
+        std::vector<uint32> ids;
+        for (EncounterDef const* d : all)
+            ids.push_back(d->id);
+        return ids;
+    }
+
+    static std::unordered_map<uint32, std::pair<std::string, std::string>> ReviewMarks()
+    {
+        std::unordered_map<uint32, std::pair<std::string, std::string>> out;
+        if (QueryResult r = CharacterDatabase.Query("SELECT encounter_id, verdict, note FROM dnd_placement_review"))
+            do
+                out[r->Fetch()[0].Get<uint32>()] = { r->Fetch()[1].Get<std::string>(), r->Fetch()[2].Get<std::string>() };
+            while (r->NextRow());
+        return out;
+    }
+
+    static std::string ReviewClean(std::string s)
+    {
+        for (char& ch : s)
+            if (ch == '^' || ch == '\n' || ch == '\r')
+                ch = ' ';
+        return s;
+    }
+
+    // where to stand to see a group: about 12 m from its middle - in front of the leader first, then round it - on
+    // walkable ground in sight of the group; 7 m if nothing at 12 is open; the leader's own spot if nothing is
+    static bool ReviewSpot(EncounterDef const& def, uint32& mapId, Position& at)
+    {
+        CreatureData const* lead = def.spawns.empty() ? nullptr : sObjectMgr->GetCreatureData(def.spawns.front());
+        if (!lead)
+            return false;
+        mapId = lead->mapid;
+        float cx = 0.f, cy = 0.f, cz = 0.f;
+        int n = 0;
+        for (uint32 g : def.spawns)
+            if (CreatureData const* d = sObjectMgr->GetCreatureData(g))
+            {
+                cx += d->posX;
+                cy += d->posY;
+                cz += d->posZ;
+                ++n;
+            }
+        cx /= n;
+        cy /= n;
+        cz /= n;
+        if (Map* map = sMapMgr->CreateBaseMap(lead->mapid))
+            for (float dist : { 12.f, 7.f })
+                for (int k = 0; k < 8; ++k)
+                {
+                    // the leader's facing, then 45 degrees either side of it, then 90, ... (0, +1, -1, +2, -2, ...)
+                    int step = (k + 1) / 2;
+                    float a = lead->orientation + float(step) * float(M_PI) / 4.f * ((k % 2) ? 1.f : -1.f);
+                    float x = cx + std::cos(a) * dist, y = cy + std::sin(a) * dist;
+                    map->LoadGrid(x, y);
+                    float z = Ground(map, x, y, cz + 6.f);
+                    if (z <= INVALID_HEIGHT || std::fabs(z - cz) > 8.f || MeshDistance(map, x, y, z) > 1.f)
+                        continue;
+                    if (!map->isInLineOfSight(x, y, z + 1.7f, cx, cy, cz + 1.5f, PHASEMASK_NORMAL, LINEOFSIGHT_ALL_CHECKS,
+                        VMAP::ModelIgnoreFlags::Nothing))
+                        continue;
+                    at.Relocate(x, y, z + 0.5f, std::atan2(cy - y, cx - x));
+                    return true;
+                }
+        at.Relocate(lead->posX, lead->posY, lead->posZ + 0.5f, lead->orientation);
+        return true;
+    }
+
+    static void ReviewShow(Player* p, Review& r, bool go)
+    {
+        int total = int(r.ids.size());
+        if (r.idx >= total)
+        {
+            auto marks = ReviewMarks();
+            int good = 0, notes = 0;
+            for (uint32 id : r.ids)
+                if (auto m = marks.find(id); m != marks.end())
+                    ++(m->second.first == "good" ? good : notes);
+            Send(p, Acore::StringFormat("RV^done^{}^{}^{}", total, good, notes));
+            Log(p, Acore::StringFormat("|cffffd100Placement review:|r the end of the walk - {} groups, {} good, {} with notes.",
+                total, good, notes));
+            return;
+        }
+        EncounterDef const* def = GetEncounterDef(r.ids[r.idx]);
+        if (!def)
+            return;
+        if (go)
+        {
+            uint32 mapId = 0;
+            Position at;
+            if (ReviewSpot(*def, mapId, at))
+                p->TeleportTo(mapId, at.GetPositionX(), at.GetPositionY(), at.GetPositionZ(), at.GetOrientation());
+        }
+        int up = 0;
+        if (Map* m = p->GetMap())
+            for (uint32 g : def->spawns)
+            {
+                auto range = m->GetCreatureBySpawnIdStore().equal_range(g);
+                for (auto itr = range.first; itr != range.second; ++itr)
+                    if (itr->second->IsAlive())
+                        ++up;
+            }
+        auto marks = ReviewMarks();
+        std::string verdict, note;
+        if (auto m = marks.find(def->id); m != marks.end())
+        {
+            verdict = m->second.first;
+            note = m->second.second;
+        }
+        ZoneDef const* z = GetZone(def->zoneId);
+        Send(p, Acore::StringFormat("RV^{}^{}^{}^{}^{}^{}^{}^{}^{}^{}", r.idx + 1, total, def->id, ReviewClean(def->name),
+            z ? ReviewClean(z->name) : std::string("?"), z ? int(z->minLevel) : 0, def->spawns.size(), up, verdict,
+            ReviewClean(note).substr(0, 150)));
+    }
+
+    static void ReviewStop(Player* p, bool quiet)
+    {
+        auto itr = sReviews.find(p->GetGUID());
+        if (itr == sReviews.end())
+            return;
+        if (!itr->second.wasGm && p->IsGameMaster())
+        {
+            p->SetGameMaster(false);
+            p->UpdateTriggerVisibility();
+        }
+        sReviews.erase(itr);
+        Send(p, "RV^off");
+        if (!quiet)
+            Log(p, "|cffffd100Placement review:|r stopped. Your marks are kept; the next walk picks up where you left off.");
+    }
+
+    void ForgetReview(Player* p) { ReviewStop(p, true); }
+
+    bool IsReviewing(Player* p) { return p && sReviews.count(p->GetGUID()); }
+
+    void ReviewMessage(Player* p, std::string const& msg)
+    {
+        if (!p->GetSession() || p->GetSession()->GetSecurity() < SEC_GAMEMASTER)
+        {
+            Error(p, "The placement review is for the host (a GM account).");
+            return;
+        }
+        std::string cmd = msg, arg;
+        if (std::size_t cut = msg.find('^'); cut != std::string::npos)
+        {
+            cmd = msg.substr(0, cut);
+            arg = msg.substr(cut + 1);
+        }
+        auto itr = sReviews.find(p->GetGUID());
+        if (cmd == "start")
+        {
+            if (itr != sReviews.end())
+            {
+                ReviewShow(p, itr->second, true);
+                return;
+            }
+            if (InCombat(p) || InDialogue(p))
+            {
+                Error(p, "Finish the fight or the conversation first.");
+                return;
+            }
+            Review r;
+            r.ids = ReviewOrder();
+            auto marks = ReviewMarks();
+            while (r.idx < int(r.ids.size()) && marks.count(r.ids[r.idx]))
+                ++r.idx;                         // (pick up at the first group nobody has marked)
+            if (arg == "first")
+                r.idx = 0;
+            r.wasGm = p->IsGameMaster();
+            if (!r.wasGm)
+            {
+                p->SetGameMaster(true);          // nothing aggros, no conversation opens, the closed zones' gates stand aside
+                p->UpdateTriggerVisibility();
+            }
+            Log(p, Acore::StringFormat("|cffffd100Placement review:|r {} groups, starting at {} (in GM mode while you look). "
+                "Good, or a note, takes you on to the next.", r.ids.size(), r.idx + 1));
+            itr = sReviews.emplace(p->GetGUID(), std::move(r)).first;
+            ReviewShow(p, itr->second, true);
+            return;
+        }
+        if (itr == sReviews.end())
+            return;
+        Review& r = itr->second;
+        if (cmd == "stop")
+            ReviewStop(p, false);
+        else if (cmd == "here")
+            ReviewShow(p, r, false);         // (landed: how many of the group are up)
+        else if (cmd == "again")
+            ReviewShow(p, r, true);
+        else if (cmd == "next" || cmd == "prev")
+        {
+            r.idx = std::clamp(r.idx + (cmd == "next" ? 1 : -1), 0, int(r.ids.size()));
+            ReviewShow(p, r, true);
+        }
+        else if ((cmd == "good" || cmd == "note") && r.idx < int(r.ids.size()))
+        {
+            std::string note = cmd == "note" ? arg.substr(0, 255) : std::string();
+            std::string who = p->GetName();
+            CharacterDatabase.EscapeString(note);
+            CharacterDatabase.EscapeString(who);
+            CharacterDatabase.DirectExecute(Acore::StringFormat("REPLACE INTO dnd_placement_review (encounter_id, verdict, note, "
+                "reviewer) VALUES ({}, '{}', '{}', '{}')", r.ids[r.idx], cmd, note, who));
+            ++r.idx;
+            ReviewShow(p, r, true);
+        }
     }
 }

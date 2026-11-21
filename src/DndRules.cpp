@@ -635,6 +635,7 @@ namespace Dnd
         LoadStory();
         LoadTreats();
         LoadItemEffects();
+        LoadThrowables();
         LoadTownsfolk();
         LoadEndgame();
         LoadPartyTuning();
