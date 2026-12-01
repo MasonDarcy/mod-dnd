@@ -559,6 +559,21 @@ namespace Dnd
         if (t.scanTimer < 500)
             return;
         t.scanTimer = 0;
+        // they've walked off (or been dragged into a fight, or died) without closing the panel: the table shuts, so
+        // nobody near is offered a game that isn't being played
+        if (!NpcOf(p, t) || InCombat(p) || !p->IsAlive())
+        {
+            if (t.phase == "yours")
+                Settle(p, t, -1);
+            if (t.wager)
+            {
+                EndWager(p, t);
+                return;
+            }
+            CloseTable(p, t);
+            sTables.erase(itr);
+            return;
+        }
         std::string who = p->GetName();
         for (auto w = t.watchers.begin(); w != t.watchers.end();)
         {

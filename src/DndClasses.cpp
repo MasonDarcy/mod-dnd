@@ -77,6 +77,12 @@ namespace Dnd
         struct CastMeta { Meta m; uint32 spell = 0; uint32 untilMs = 0; };
         std::unordered_map<ObjectGuid, CastMeta> sCastMeta;
 
+        // upcasting: the slot level picked for a character's next cast of a spell, and the level each of their spells
+        // was last cast at - what its hits (missiles land after the cast), its area's turns and its free repeats use
+        struct Upcast { uint32 spell = 0; int level = 0; };
+        std::unordered_map<ObjectGuid, Upcast> sUpcast;
+        std::unordered_map<ObjectGuid, std::unordered_map<uint32, int>> sCastAt;
+
         uint32 NowMs() { return GameTime::GetGameTimeMS().count(); }
     }
 
@@ -157,6 +163,14 @@ namespace Dnd
         return itr == sShapes.end() ? nullptr : GetBeastForm(itr->second.form);
     }
 
+    // the temporary hit points that are the druid's own: in Wild Shape the pool on the sheet is the beast's (it lives in
+    // memory with the shape, so a save - a logout, a restart - keeps theirs, never the beast's)
+    int OwnTempHp(Player* p)
+    {
+        auto itr = p ? sShapes.find(p->GetGUID()) : sShapes.end();
+        return itr == sShapes.end() ? GetSheet(p).tempHp : itr->second.savedTempHp;
+    }
+
     int WildShapeMax(Player* p) { return IsClass(p, CLASS_DND_DRUID) && Level(p) >= 2 ? 2 : 0; }
 
     // ---------------------------------------------------------------- the cleric
@@ -184,6 +198,12 @@ namespace Dnd
         PushSheet(p);
         Log(p, Acore::StringFormat("|cff80ff80You take the shape of a {}: AC {}, {} hit points of its own, {} {}d... ({} Wild Shape "
             "left).|r", f->name, f->ac, f->hp, f->attack, f->dice, WildShapeMax(p) - s.wildShapeUsed));
+        if (Encounter* e = EncounterOf(p->GetGUID()))   // the others in the fight are told too
+            for (Combatant const& o : e->order)
+                if (o.player && !o.gone && o.guid != p->GetGUID())
+                    if (Player* op = ObjectAccessor::FindPlayer(o.guid))
+                        Log(op, Acore::StringFormat("|cff80ff80{} takes the shape of a {}: {} hit points of its own in front of "
+                            "their own (the count on their Wild Shape buff).|r", p->GetName(), f->name, f->hp));
         if (Encounter* e = EncounterOf(p->GetGUID()))
             PushOrder(*e);
     }
@@ -577,7 +597,8 @@ namespace Dnd
         return c && c->raging;
     }
 
-    void ForgetClasses(ObjectGuid g) { sMeta.erase(g); sCastMeta.erase(g); sSneak.erase(g); sShapes.erase(g); sInspired.erase(g); }
+    void ForgetClasses(ObjectGuid g) { sMeta.erase(g); sCastMeta.erase(g); sSneak.erase(g); sShapes.erase(g); sInspired.erase(g);
+        sUpcast.erase(g); sCastAt.erase(g); }
 
     // ---------------------------------------------------------------- the warlock
     // Pact Magic: 1 slot at level 1, 2 from level 2; their level is 1, 2 at 3, 3 at 5 - every spell goes off at it
@@ -600,9 +621,37 @@ namespace Dnd
     bool HasInvocation(Player* p, char const* name) { return IsClass(p, CLASS_DND_WARLOCK) && HasPick(p, std::string("inv:") + name); }
     bool HasPact(Player* p, char const* name) { return IsClass(p, CLASS_DND_WARLOCK) && HasPick(p, std::string("pact:") + name); }
 
-    int CastLevel(Player* p, int spellLevel)
+    int CastLevel(Player* p, uint32 spellId, int spellLevel)
     {
+        if (auto itr = sCastAt.find(p->GetGUID()); itr != sCastAt.end())
+            if (auto at = itr->second.find(spellId); at != itr->second.end())
+                return std::max(spellLevel, at->second);
         return IsClass(p, CLASS_DND_WARLOCK) ? std::max(spellLevel, PactLevel(p)) : spellLevel;
+    }
+
+    void NoteCastLevel(Player* p, uint32 spellId, int level) { sCastAt[p->GetGUID()][spellId] = level; }
+
+    void ArmUpcast(Player* p, uint32 spellId, int level)
+    {
+        ActionInfo const* a = GetAction(spellId);
+        if (!a || a->slotLevel < 1 || !p->HasSpell(spellId))
+            return;
+        if (IsClass(p, CLASS_DND_WARLOCK) || level <= a->slotLevel || level > 9 || SlotsMax(p, level) <= 0)
+        {
+            SpendUpcast(p, spellId);             // its own level again
+            return;
+        }
+        sUpcast[p->GetGUID()] = { spellId, level };
+        Send(p, Acore::StringFormat("UC^{}^{}", spellId, level));
+    }
+
+    void SpendUpcast(Player* p, uint32 spellId)
+    {
+        auto itr = sUpcast.find(p->GetGUID());
+        if (itr == sUpcast.end() || itr->second.spell != spellId)
+            return;
+        sUpcast.erase(itr);
+        Send(p, "UC");
     }
 
     int SlotToSpend(Player* p, uint32 spellId, int spellLevel)
@@ -615,13 +664,17 @@ namespace Dnd
         if (spellId == SPELL_HEX)
             if (Combatant* c = CombatantOf(p->GetGUID()); c && c->hexFree)
                 return 0;                    // the hexed creature died: the curse moves on for free
-        if (spellId == SPELL_CALL_LIGHTNING || spellId == SPELL_WITCH_BOLT || spellId == SPELL_AURA_OF_VITALITY)
+        if (spellId == SPELL_CALL_LIGHTNING || spellId == SPELL_WITCH_BOLT || spellId == SPELL_AURA_OF_VITALITY ||
+            spellId == SPELL_MOONBEAM)        // (the beam moved: 5e's Action to move it 18 m)
             if (Combatant* c = CombatantOf(p->GetGUID()); c && c->concentration == spellId)
                 return 0;                    // the storm is already overhead / the arc still holds: again, no slot
         if (spellId == SPELL_SPIRITUAL_WEAPON)
             if (Combatant* c = CombatantOf(p->GetGUID()); c && c->spiritWeapon)
                 return 0;                    // the weapon is already out: it strikes again for nothing
-        return IsClass(p, CLASS_DND_WARLOCK) ? PactLevel(p) : spellLevel;
+        if (IsClass(p, CLASS_DND_WARLOCK))
+            return PactLevel(p);
+        auto up = sUpcast.find(p->GetGUID());
+        return up != sUpcast.end() && up->second.spell == spellId ? std::max(spellLevel, up->second.level) : spellLevel;
     }
 
     // ---------------------------------------------------------------- wild magic

@@ -310,7 +310,7 @@ namespace Dnd
     static int MetaDue(Player* p) { return IsClass(p, CLASS_SORCERER) && Level(p) >= 3 ? 2 : 0; }
 
     // the warlock's Eldritch Invocations (two at 2, three at 5: "inv:Agonizing Blast") and Pact Boon at 3 ("pact:Blade")
-    static char const* const sInvocations[] = { "Agonizing Blast", "Repelling Blast", "Armor of Shadows", "Fiendish Vigour",
+    static char const* const sInvocations[] = { "Agonizing Blast", "Searing Blast", "Armor of Shadows", "Fiendish Vigour",
         "Beguiling Influence", "Thirsting Blade" };
     static char const* const sPacts[] = { "Blade", "Tome" };
     static int PicksWith(Player* p, char const* prefix)
@@ -401,7 +401,10 @@ namespace Dnd
                 switch (level)
                 {
                     case 2: return "Cunning Action - Dash, Disengage or Hide as a Bonus Action";
-                    case 3: return "Roguish Archetype - choose Thief or Assassin|Sneak Attack 2d6";
+                    case 3: return IsSubclass(p, "Thief")
+                        ? "Sneak Attack 2d6|Fast Hands - a second Bonus Action, and a grenade thrown is a Bonus Action|"
+                          "Second-Story Work - jump a metre farther for each point of Dexterity"
+                        : "Roguish Archetype - choose Thief or Assassin|Sneak Attack 2d6";
                     case 4: return asi;
                     case 5: return "Uncanny Dodge - your reaction halves an attack's damage|Sneak Attack 3d6|Proficiency bonus +3";
                     case 6: return "Expertise - Perception and Investigation";
@@ -456,8 +459,9 @@ namespace Dnd
                     case 4: return asi;
                     case 5: return "Font of Inspiration - Bardic Inspiration comes back on a short rest, and its die is a d8|"
                         "3rd-level spell slots - Hypnotic Pattern|Proficiency bonus +3|Cantrips now roll two dice";
-                    case 6: return IsSubclass(p, "Valor") ? "Extra Attack - the Attack action swings twice"
-                        : "Magical Secrets - Fireball and Misty Step";
+                    case 6: return std::string(IsSubclass(p, "Valor") ? "Extra Attack - the Attack action swings twice"
+                        : "Magical Secrets - Fireball and Misty Step") +
+                        "|Countercharm - friends within 9 m have advantage on saves against fear and charms";
                     default: return "";
                 }
             case CLASS_CLERIC:
@@ -507,7 +511,8 @@ namespace Dnd
             case 5: return "3rd-level spell slots and spells|Proficiency bonus +3|Cantrips now roll two dice";
             case 6:
                 if (IsSubclass(p, "Abjuration"))
-                    return "Warded Rest - a short rest fully restores your Arcane Ward";
+                    return "Projected Ward - your Arcane Ward takes the hits for friends within 9 m (your reaction)|"
+                        "Warded Rest - a short rest fully restores your Arcane Ward";
                 if (IsSubclass(p, "Evocation"))
                     return "Potent Cantrip - your damage cantrips deal half damage even when they miss";
                 return "Your Arcane Tradition grows stronger";

@@ -358,7 +358,7 @@ namespace Dnd
         }
         if (t.item)
         {
-            p->AddItem(t.item, count);
+            GiveOrMail(p, t.item, count);
             if (ItemTemplate const* it = sObjectMgr->GetItemTemplate(t.item))
                 parts.push_back(count > 1 ? Acore::StringFormat("{} x{}", it->Name1, count) : it->Name1);
         }

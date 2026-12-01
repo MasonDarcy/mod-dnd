@@ -271,21 +271,75 @@ namespace Dnd
         return p && item && p->GetItemCount(item, false) >= count;
     }
 
-    // into the bags - or, when they're full, by post (a story's gift happens once: it mustn't be lost)
-    static void GiveOrMail(Player* p, uint32 item, uint32 count)
+    // into the bags - and what doesn't fit, by post (a find, a gift, a reward happens once: it mustn't be lost). AddItem
+    // stores what it can and calls that a success, so what arrived is counted; a share each of a thing that doesn't stack
+    // is several items
+    void GiveOrMail(Player* p, uint32 item, uint32 count)
     {
-        if (p->AddItem(item, count))
+        ItemTemplate const* t = sObjectMgr->GetItemTemplate(item);
+        if (!t || !count)
             return;
+        uint32 before = p->GetItemCount(item, true);
+        p->AddItem(item, count);
+        uint32 got = p->GetItemCount(item, true) - before;
+        if (got >= count)
+            return;
+        uint32 left = count - got;
+        uint32 stack = std::max<uint32>(1, t->GetMaxStackSize());
         CharacterDatabaseTransaction trans = CharacterDatabase.BeginTransaction();
-        MailDraft draft("Kept for you", "Your bags were full, so this was sent on.");
-        if (Item* it = Item::CreateItem(item, count))
+        while (left)
         {
-            it->SaveToDB(trans);
-            draft.AddItem(it);
+            MailDraft draft("Kept for you", "Your bags were full, so this was sent on.");
+            for (uint32 n = 0; left && n < MAX_MAIL_ITEMS; ++n)
+            {
+                uint32 here = std::min(left, stack);
+                left -= here;
+                if (Item* it = Item::CreateItem(item, here))
+                {
+                    it->SaveToDB(trans);
+                    draft.AddItem(it);
+                }
+            }
+            draft.SendMailTo(trans, MailReceiver(p), MailSender(MAIL_NORMAL, 0), MAIL_CHECK_MASK_COPIED);
         }
-        draft.SendMailTo(trans, MailReceiver(p), MailSender(MAIL_NORMAL, 0), MAIL_CHECK_MASK_COPIED);
         CharacterDatabase.CommitTransaction(trans);
-        Log(p, "|cffff8040Your bags are full - it was sent to your mailbox.|r");
+        Log(p, Acore::StringFormat("|cffff8040Your bags are full - {} {} sent to your mailbox.|r", t->Name1,
+            count - got > 1 ? Acore::StringFormat("x{} were", count - got) : "was"));
+    }
+
+    // a delivery from a merchant to every character on the server, online or not (.dnd mailall): `count` of `item`, each
+    // its own attachment, as the merchant's own letter - never the GM's
+    uint32 MailEveryone(uint32 item, uint32 count, uint32 senderEntry)
+    {
+        ItemTemplate const* t = sObjectMgr->GetItemTemplate(item);
+        CreatureTemplate const* from = sObjectMgr->GetCreatureTemplate(senderEntry);
+        if (!t || !from || !count || count > MAX_MAIL_ITEMS)
+            return 0;
+        std::string subject = Acore::StringFormat("{} x{}", t->Name1, count);
+        std::string text = Acore::StringFormat("Your order, delivered: {} {}{}, good stitching and no holes. Pleasure doing "
+            "business.\n\n- {}{}", count, t->Name1, count > 1 ? "s" : "", from->Name,
+            from->SubName.empty() ? "" : ", " + from->SubName);
+        CharacterDatabaseTransaction trans = CharacterDatabase.BeginTransaction();
+        uint32 sent = 0;
+        if (QueryResult r = CharacterDatabase.Query("SELECT guid FROM characters"))
+            do
+            {
+                uint32 low = r->Fetch()[0].Get<uint32>();
+                MailDraft draft(subject, text);
+                for (uint32 i = 0; i < count; ++i)
+                    if (Item* it = Item::CreateItem(item, 1))
+                    {
+                        it->SaveToDB(trans);
+                        draft.AddItem(it);
+                    }
+                Player* online = ObjectAccessor::FindPlayerByLowGUID(low);
+                draft.SendMailTo(trans, online ? MailReceiver(online) : MailReceiver(low), MailSender(MAIL_CREATURE, senderEntry),
+                    MAIL_CHECK_MASK_COPIED);
+                ++sent;
+            } while (r->NextRow());
+        CharacterDatabase.CommitTransaction(trans);
+        FileLog(Acore::StringFormat("mailall: {} x{} from {} to {} characters", t->Name1, count, from->Name, sent));
+        return sent;
     }
 
     // (the story key behind a flag: "story:" flags are stored by their bare name)

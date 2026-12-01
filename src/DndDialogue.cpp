@@ -9,8 +9,12 @@
  */
 #include "Dnd.h"
 #include <map>
+#include <set>
+#include <unordered_map>
 
+#include "Containers.h"
 #include "Creature.h"
+#include "Random.h"
 #include "DatabaseEnv.h"
 #include "Log.h"
 #include "ObjectMgr.h"
@@ -56,6 +60,8 @@ namespace Dnd
         std::vector<std::string> need;       // clues the player must have learned ("!clue": must not have)
         std::string adv;                     // knowing this clue gives advantage on the check
         bool once = false;                   // gone after it has been picked
+        bool clash = false;                  // goes against what the scene's tell shows: its check at disadvantage
+        bool fits = false;                   // what the scene's tell points to: a peace reached through it earns Inspiration
     };
 
     struct DialogueNode
@@ -73,6 +79,9 @@ namespace Dnd
         std::vector<DialogueOption> options;
     };
 
+    struct Tell { int dc = 0; std::string text, clues; };
+    static std::unordered_map<uint32, std::vector<Tell>> sTells;   // encounter -> its tells, lowest DC first
+
     struct Talk
     {
         uint32 encounterId = 0;
@@ -82,6 +91,8 @@ namespace Dnd
         std::set<std::string> clues;         // what the player has learned (and which one-time options are used)
         int patience = 0, patienceMax = 0;
         std::string rumor;                   // (a villager) what they open with about the story, before their usual line
+        std::string tell;                    // what you notice as it opens (the scene's tell), after its first line
+        bool readWin = false;                // picked the option the tell pointed to: a peace earns Inspiration
         bool secured = false;                // offered a no-roll way out to PEACE: later failures don't start fights
         bool wagering = false;               // a wager's hand is being played (the talk waits for WagerResult)
         int32 wagerWin = 0, wagerLose = 0;   // where the talk goes on a win / a loss (a push comes back here)
@@ -500,7 +511,7 @@ namespace Dnd
             } while (r->NextRow());
         }
         uint32 options = 0;
-        if (QueryResult r = WorldDatabase.Query("SELECT node_id, idx, text, skill, dc, next_ok, next_fail, req, need, adv, once "
+        if (QueryResult r = WorldDatabase.Query("SELECT node_id, idx, text, skill, dc, next_ok, next_fail, req, need, adv, once, clash, fits "
             "FROM dnd_dialogue_option ORDER BY node_id, idx"))
         {
             do
@@ -523,14 +534,25 @@ namespace Dnd
                         o.need.emplace_back(v);
                 o.adv = f[9].Get<std::string>();
                 o.once = f[10].Get<bool>();
+                o.clash = f[11].Get<bool>();
+                o.fits = f[12].Get<bool>();
                 if (!o.skill.empty() && !FindSkill(o.skill))
                     LOG_ERROR("module", "mod-dnd: dialogue node {} option {} uses unknown skill '{}'", itr->first, o.idx, o.skill);
                 itr->second.options.push_back(o);
                 ++options;
             } while (r->NextRow());
         }
+        // the scenes' tells: what a passive look at them shows, by how good the look is (tools/dialogue_defs.py)
+        sTells.clear();
+        if (QueryResult r = WorldDatabase.Query("SELECT encounter_id, dc, text, clues FROM dnd_dialogue_tell ORDER BY encounter_id, dc"))
+            do
+            {
+                Field* f = r->Fetch();
+                sTells[f[0].Get<uint32>()].push_back({ f[1].Get<int32>(), f[2].Get<std::string>(), f[3].Get<std::string>() });
+            } while (r->NextRow());
         sTalks.clear();
-        LOG_INFO("module", "mod-dnd: {} dialogue nodes, {} options", sNodes.size(), options);
+        LOG_INFO("module", "mod-dnd: {} dialogue nodes, {} options, {} scenes with a tell", sNodes.size(), options,
+            sTells.size());
     }
 
     // ------------------------------------------------------------------ helpers
@@ -639,6 +661,15 @@ namespace Dnd
     }
 
     static std::string OnceKey(DialogueOption const& o) { return "#" + o.text; }
+
+    // what an encounter remembers between talks (walking off and talking again, or a friend trying next): the checks
+    // anyone has failed there - each is one try for the whole world, wherever the same option shows up again - and the
+    // patience left (a fight that follows wipes the slate; a server restart forgets both)
+    static std::unordered_map<uint32, std::set<std::string>> sFailedChecks;
+    static std::unordered_map<uint32, int> sPatienceLeft;
+    constexpr int DEFAULT_PATIENCE = 3;
+    static std::string CheckKey(DialogueOption const& o) { return o.skill + "|" + o.text; }
+    void ForgetTalkMemory() { sFailedChecks.clear(); sPatienceLeft.clear(); }
     // where a conversation's clues are shared (StoryLearnClue): the encounter, or the villager
     static std::string ClueScope(Talk const& t)
     {
@@ -655,6 +686,10 @@ namespace Dnd
                     return false;            // a specialist's option: only the trained think of it
         if (o.once && t.clues.count(OnceKey(o)))
             return false;
+        if (t.encounterId && !o.skill.empty())
+            if (auto f = sFailedChecks.find(t.encounterId); f != sFailedChecks.end() && f->second.count(CheckKey(o)))
+                return false;                // somebody already tried this and failed: no second go
+
         for (std::string const& c : o.need)
         {
             bool negated = !c.empty() && c[0] == '!';
@@ -681,6 +716,15 @@ namespace Dnd
     static void ShowNode(Player* p, Talk& t);
     static void Proceed(Player* p, Talk t, Creature* speaker, EncounterDef const* def, bool town, int32 next);
     static void ResolveRoll(Player* p);
+    // advantage from a clue: any one of a comma-separated list ("lame,found:lame_beast")
+    static bool AnyClue(Talk const& t, std::string const& list)
+    {
+        for (std::string_view v : Acore::Tokenize(list, ',', false))
+            if (!v.empty() && t.clues.count(std::string(v)))
+                return true;
+        return false;
+    }
+
     static void SendNode(Player* to, Player* p, Talk& t, DialogueNode const& n, Creature* speaker, std::string const& voiceName,
         std::string const& text);
     static void Peace(Player* p, Creature* speaker, EncounterDef const& def, bool halfXp = false);
@@ -798,6 +842,11 @@ namespace Dnd
         }
 
         std::string text = ClassText(p, n.text, speaker);
+        if (!t.tell.empty())
+        {
+            text += " / " + t.tell;                 // what you noticed, under the opening
+            t.tell.clear();
+        }
         if (!t.rumor.empty())
         {
             text = t.rumor + " / " + text;           // they open with the news, then their usual line
@@ -838,7 +887,7 @@ namespace Dnd
             bool attack = o.skill.empty() && (o.nextOk == NEXT_FIGHT || o.nextOk == NEXT_AMBUSH);
             if (o.skill.empty() && o.nextOk == NEXT_PEACE)
                 t.secured = true;            // they could walk away with the win right now
-            bool adv = !o.adv.empty() && t.clues.count(o.adv);
+            bool adv = AnyClue(t, o.adv);
             Send(to, Acore::StringFormat("DO^{}^{}^{}^{}^{}^{}^{}^{}", o.idx, o.req, skill, dc, bonus, attack ? 1 : 0, adv ? 1 : 0,
                 ClassText(p, o.text, speaker).substr(0, 180)));
         }
@@ -1000,6 +1049,55 @@ namespace Dnd
         Log(p, "|cffffd100You strike from hiding - your enemies are Surprised!|r");
     }
 
+    // a scene ended without a fight: what the creatures would have left on their bodies - coin and anything worth having
+    // (not their junk or trophies) - is handed over instead (the user's call, 2026-11-30: talking pays too), half of it on
+    // a sour note; once, to those resolving it for the first time, a share in turn
+    static void TalkSpoils(std::vector<Player*> const& party, EncounterDef const& def, bool halfXp)
+    {
+        std::vector<Player*> takers;
+        for (Player* o : party)
+            if (!HasCleared(o, def.id))
+                takers.push_back(o);
+        if (takers.empty())
+            return;
+        std::size_t turn = 0;
+        for (uint32 spawn : def.spawns)
+        {
+            CreatureData const* data = sObjectMgr->GetCreatureData(spawn);
+            CreatureStats const* st = data ? GetStats(data->id) : nullptr;
+            if (!st)
+                continue;
+            uint32 coin = st->coinMax && roll_chance_f(st->coinChance) ? urand(st->coinMin, st->coinMax) : 0;
+            std::vector<std::pair<uint32, uint32>> items;
+            for (CreatureDrop const& d : st->drops)
+                if (roll_chance_f(halfXp ? d.chance / 2.f : d.chance))
+                {
+                    uint32 item = Acore::Containers::SelectRandomContainerElement(d.items);
+                    ItemTemplate const* t = sObjectMgr->GetItemTemplate(item);
+                    if (t && t->Quality >= ITEM_QUALITY_NORMAL)  // (no rocks, bottles or teeth)
+                        items.emplace_back(item, urand(d.minCount, d.maxCount));
+                }
+            if (halfXp)
+                coin /= 2;
+            if (!coin && items.empty())
+                continue;
+            Player* p = takers[turn++ % takers.size()];
+            std::string what;
+            if (coin)
+            {
+                p->ModifyMoney(int32(coin));
+                what = MoneyText(coin);
+            }
+            for (auto const& [item, count] : items)
+            {
+                GiveOrMail(p, item, count);
+                if (ItemTemplate const* t = sObjectMgr->GetItemTemplate(item))
+                    what += (what.empty() ? "" : ", ") + (count > 1 ? Acore::StringFormat("{} x{}", t->Name1, count) : t->Name1);
+            }
+            Log(p, Acore::StringFormat("|cffffd100For your trouble ({}): {}.|r", def.name, what));
+        }
+    }
+
     static void Peace(Player* p, Creature* speaker, EncounterDef const& def, bool halfXp)
     {
         speaker->HandleEmoteCommand(EMOTE_ONESHOT_BOW);
@@ -1019,6 +1117,7 @@ namespace Dnd
             Send(pl, "RZ^" + p->GetName());  // who settled it: they hear their instrument (DnDInstruments.lua)
             Send(pl, "V^RESOLVED");
         }
+        TalkSpoils(party, def, halfXp);
         ShareEncounterWon(party, def, true, halfXp);
     }
 
@@ -1029,6 +1128,47 @@ namespace Dnd
     {
         auto itr = sDeclined.find({ p->GetGUID(), encounterId });
         return itr != sDeclined.end() && getMSTimeDiff(getMSTime(), itr->second) < 0x80000000u;
+    }
+
+    // the tell: a passive look at the scene as it opens - 10 + the better of Perception and Insight - shows the most
+    // its score reaches (the tiers are DCs; 0 is what anyone sees), and teaches that tier's clues
+    static void ReadTheScene(Player* p, Talk& t)
+    {
+        auto itr = sTells.find(t.encounterId);
+        if (itr == sTells.end())
+            return;
+        SkillDef const* per = FindSkill("Perception");
+        SkillDef const* ins = FindSkill("Insight");
+        int pb = per ? SkillBonus(p, *per) : 0, ib = ins ? SkillBonus(p, *ins) : 0;
+        int score = 10 + std::max(pb, ib);
+        Tell const* best = nullptr;
+        for (Tell const& tl : itr->second)
+            if (tl.dc <= score)
+                best = &tl;
+        if (!best)
+            return;
+        t.tell = Acore::StringFormat("|cff9ad0ff[{} {}]|r {}", ib > pb ? "Insight" : "Perception", score,
+            ClassText(p, best->text, nullptr));
+        Send(p, "DTLX");
+        SendLong(p, "DTL^", t.tell);              // pinned at the top of the panel for the whole talk
+        for (std::string_view v : Acore::Tokenize(best->clues, ',', false))
+            if (!v.empty())
+                t.clues.emplace(v);
+    }
+
+    std::string TellFor(Player* p, uint32 encounterId)
+    {
+        auto itr = sTells.find(encounterId);
+        if (itr == sTells.end() || !p)
+            return "";
+        SkillDef const* per = FindSkill("Perception");
+        SkillDef const* ins = FindSkill("Insight");
+        int score = 10 + std::max(per ? SkillBonus(p, *per) : 0, ins ? SkillBonus(p, *ins) : 0);
+        Tell const* best = nullptr;
+        for (Tell const& tl : itr->second)
+            if (tl.dc <= score)
+                best = &tl;
+        return best ? ClassText(p, best->text, nullptr) : "";
     }
 
     bool StartDialogue(Player* p, Creature* speaker, bool clicked)
@@ -1071,12 +1211,16 @@ namespace Dnd
         t.encounterId = def->id;
         t.node = StoryStartNode(def->id, def->dialogueNode);
         t.speaker = leader->GetGUID();
-        t.patience = t.patienceMax = std::max(0, def->patience);
+        // (a scene written without a meter gets one all the same: three failures and they've had enough)
+        t.patience = t.patienceMax = def->patience > 0 ? def->patience : DEFAULT_PATIENCE;
+        if (auto left = sPatienceLeft.find(def->id); left != sPatienceLeft.end())
+            t.patience = std::clamp(left->second, 1, t.patienceMax);  // they remember the last talk (1: one more chance)
         for (std::string const& f : TreatFlags(p))
             t.clues.insert("found:" + f);
         if (!Test::IsBot(p->GetGUID()))
             for (std::string const& c : StoryClues(ClueScope(t)))
                 t.clues.insert(c);                   // what any of you already learned from them    // things found in the world count as clues ("found:compass")
+        ReadTheScene(p, t);                      // the tell: what a passive look shows, and the clues it gives
         // turn to whoever is talking and hold still for the conversation; the addon draws the letterbox bars
         p->StopMoving();
         SetRooted(p, true);              // rooted first, then turned to face them (the turn is a tiny teleport)
@@ -1137,6 +1281,8 @@ namespace Dnd
             d = d->second == p->GetGUID() ? sWatchDeclined.erase(d) : std::next(d);
         if (leave)
             sDeclined[{ p->GetGUID(), itr->second.encounterId }] = getMSTime() + cooldownMs;
+        if (itr->second.encounterId && itr->second.patienceMax > 0)
+            sPatienceLeft[itr->second.encounterId] = itr->second.patience;   // (a fight that follows clears it: Proceed)
         // whoever walked off during the talk is gone for good once it's over (like a won fight)
         if (EncounterDef const* def = GetEncounterDef(itr->second.encounterId))
             for (uint32 i = 1; i <= def->spawns.size(); ++i)
@@ -1263,12 +1409,27 @@ namespace Dnd
             }
             return;
         }
+        if (opt->fits)
+            itr->second.readWin = t.readWin = true;   // the approach the tell pointed to (a peace from here earns Inspiration)
+        if (opt->clash && t.patienceMax > 0)
+        {
+            // the approach the tell warned against: it costs patience before the dice even land
+            itr->second.patience = std::max(0, itr->second.patience - 1);
+            t.patience = itr->second.patience;
+            Log(p, Acore::StringFormat("|cffff8060{} drops - they don't like where this is going.|r",
+                def && !def->meterLabel.empty() ? def->meterLabel : "Patience"));
+            for (Player* to : Audience(p))
+                Send(to, Acore::StringFormat("DP^{}^{}^{}", t.patience, t.patienceMax,
+                    def && !def->meterLabel.empty() ? def->meterLabel : std::string("Patience")));
+        }
         int32 next = opt->nextOk;
         if (!opt->skill.empty())
         {
             SkillDef const* s = FindSkill(opt->skill);
             int bonus = s ? SkillBonus(p, *s) : 0;
-            int adv = !opt->adv.empty() && t.clues.count(opt->adv) ? 1 : 0;
+            int adv = AnyClue(t, opt->adv) ? 1 : 0;
+            if (opt->clash)
+                adv -= 1;                        // against the grain of what the tell shows: disadvantage
             if (s && s->ability == STR && StrengthCheckAdvantage(p))
                 adv = 1;                         // Aspect of the Bear
             if (s && ItemSkillAdvantage(p, s->name))
@@ -1291,6 +1452,42 @@ namespace Dnd
             for (Player* to : Audience(p))
                 Send(to, Acore::StringFormat("DR^{}^{}^{}^{}^{}", opt->skill, r.natural, bonus, dc, ok ? 1 : 0));
             next = ok ? opt->nextOk : opt->nextFail;
+            if (!ok && SpendHeroic(p, "check"))
+            {
+                r = RollD20(bonus, adv);         // Inspiration: the failed check rolled again
+                ok = r.natural == 20 || (r.natural != 1 && r.total >= dc);
+                Log(p, Acore::StringFormat("   {} check (DC {}), again: {} - {}", opt->skill, dc, r.text,
+                    ok ? "|cff40ff40SUCCESS|r" : "|cffff4040FAILURE|r"));
+                next = ok ? opt->nextOk : opt->nextFail;
+            }
+            if (!ok && opt->clash && def)
+            {
+                // the approach the scene warned against, and it failed: no second chance - straight to the worst of it
+                next = def->snapNode ? int32(def->snapNode) : (LeadsToFight(next) ? next : NEXT_FIGHT);
+                Log(p, "|cffff6040That was exactly the wrong thing to try.|r");
+            }
+            if (!ok && t.encounterId)
+            {
+                // one try: nobody gets this check again here, not by walking off and back, not a friend
+                sFailedChecks[t.encounterId].insert(CheckKey(*opt));
+                // and a failure tries their patience - unless the line it leads to does that already
+                auto fn = next > 0 ? sNodes.find(uint32(next)) : sNodes.end();
+                if (fn != sNodes.end() && fn->second.patience >= 0 && t.patienceMax > 0 && !opt->clash)
+                {
+                    itr->second.patience = std::max(0, itr->second.patience - 1);
+                    t.patience = itr->second.patience;
+                    std::string label = def && !def->meterLabel.empty() ? def->meterLabel : std::string("Patience");
+                    Log(p, Acore::StringFormat("|cffff8060{} drops.|r", label));
+                    for (Player* to : Audience(p))
+                        Send(to, Acore::StringFormat("DP^{}^{}^{}", t.patience, t.patienceMax, label));
+                    if (t.patience == 0 && def)
+                    {
+                        next = def->snapNode ? int32(def->snapNode) : NEXT_FIGHT;    // that was the last straw
+                        if (!def->snapNode)
+                            Log(p, "|cffff6040They've had enough.|r");
+                    }
+                }
+            }
             if (!ok && t.secured && def && LeadsToFight(next))
             {
                 // the problem was already solved before this went wrong: it sours instead of coming to blows
@@ -1361,12 +1558,16 @@ namespace Dnd
         else if (next == NEXT_FIGHT || next == NEXT_AMBUSH)
         {
             CloseDialogue(p, false);
+            sPatienceLeft.erase(def->id);        // (the fight is the reckoning: a talk after a wipe starts afresh)
             StartFight(p, speaker, *def, next == NEXT_AMBUSH, false, t.wound);
         }
         else if (next == NEXT_PEACE || next == NEXT_SOUR)
         {
+            bool inspired = next == NEXT_PEACE && t.readWin;
             CloseDialogue(p, false);
             Peace(p, speaker, *def, next == NEXT_SOUR);
+            if (inspired)
+                GrantHeroic(p, def->name);
         }
     }
 
@@ -1725,7 +1926,7 @@ namespace Dnd
         }
         if (g.item)
         {
-            p->AddItem(g.item, 1);
+            GiveOrMail(p, g.item, 1);
             if (ItemTemplate const* it = sObjectMgr->GetItemTemplate(g.item))
                 reward += (reward.empty() ? "" : "   |   ") + it->Name1;
         }

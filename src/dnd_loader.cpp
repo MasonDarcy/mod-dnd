@@ -5,6 +5,7 @@
 #include "Dnd.h"
 
 #include "AllCreatureScript.h"
+#include "AllSpellScript.h"
 #include "Chat.h"
 #include "CommandScript.h"
 #include "Config.h"
@@ -18,6 +19,7 @@
 #include "ObjectAccessor.h"
 #include "ObjectMgr.h"
 #include "Player.h"
+#include "Group.h"
 #include "PlayerScript.h"
 #include "ScriptMgr.h"
 #include "ScriptedGossip.h"
@@ -69,6 +71,24 @@ namespace Dnd
             AoePreview(p, msg.substr(4));
         else if (msg == "inspect")
             Inspect(p);
+        else if (msg.rfind("hpreport^", 0) == 0)
+        {
+            // /bg3 hp: what this client shows, beside the server's own numbers for them and their group (an HP that
+            // looks wrong on one screen and not another)
+            std::string server = Acore::StringFormat("{} {}/{}", p->GetName(), p->GetHealth(), p->GetMaxHealth());
+            if (Group* g = p->GetGroup())
+                for (GroupReference* r = g->GetFirstMember(); r; r = r->next())
+                    if (Player* m = r->GetSource(); m && m != p)
+                        server += Acore::StringFormat("; {} {}/{}", m->GetName(), m->GetHealth(), m->GetMaxHealth());
+            LOG_INFO("module", "mod-dnd: HP report from {} - client: {} | server: {}", p->GetName(), msg.substr(9), server);
+            Dnd::Log(p, "|cffffd100[D&D HP]|r the server has: " + server);
+        }
+        else if (msg.rfind("upcast^", 0) == 0)
+        {
+            std::size_t sep = msg.find('^', 7);  // upcast^<spell id>^<slot level>
+            if (sep != std::string::npos)
+                ArmUpcast(p, uint32(std::strtoul(msg.c_str() + 7, nullptr, 10)), std::atoi(msg.c_str() + sep + 1));
+        }
         else if (msg == "throwlist")
             PushThrowables(p);
         else if (msg.rfind("throw^", 0) == 0)
@@ -251,8 +271,9 @@ class DndMovementScript : public MovementHandlerScript
 public:
     DndMovementScript() : MovementHandlerScript("DndMovementScript") { }
 
-    void OnPlayerMove(Player* p, MovementInfo info, uint32 /*opcode*/) override
+    void OnPlayerMove(Player* p, MovementInfo info, uint32 opcode) override
     {
+        PlayerFallMove(p, info, opcode);         // (a landing from high enough hurts: DndSpells.cpp)
         OnPlayerMoved(p, info.pos);
     }
 };
@@ -302,6 +323,28 @@ public:
         if (Player* p = unit->ToPlayer())
             if (app && GetAction(app->GetBase()->GetId()))
                 PushSheet(p);
+    }
+};
+
+// Mounting up: only between fights (checked again as the cast ends, so a fight that starts meanwhile stops it).
+class DndMountScript : public AllSpellScript
+{
+public:
+    DndMountScript() : AllSpellScript("DndMountScript", { ALLSPELLHOOK_ON_SPELL_CHECK_CAST }) { }
+
+    void OnSpellCheckCast(Spell* spell, bool /*strict*/, SpellCastResult& res) override
+    {
+        Player* p = spell->GetCaster() ? spell->GetCaster()->ToPlayer() : nullptr;
+        if (!p || !spell->GetSpellInfo()->HasAura(SPELL_AURA_MOUNTED))
+            return;
+        std::string why;
+        if (!CanMount(p, why))
+        {
+            Error(p, why);
+            res = SPELL_FAILED_DONT_REPORT;
+            return;
+        }
+        StopSneaking(p);
     }
 };
 
@@ -476,6 +519,7 @@ public:
         {
             { "reload",  HandleReload,  rbac::RBAC_PERM_COMMAND_RELOAD, Console::Yes },
             { "rest",    HandleRest,    rbac::RBAC_PERM_COMMAND_DEBUG,  Console::No },
+            { "mailall", HandleMailAll, rbac::RBAC_PERM_COMMAND_RELOAD, Console::Yes },
             { "sheet",   HandleSheet,   rbac::RBAC_PERM_COMMAND_DEBUG,  Console::No },
             { "fight",   HandleFight,   rbac::RBAC_PERM_COMMAND_DEBUG,  Console::No },
             { "endturn", HandleEndTurn, rbac::RBAC_PERM_COMMAND_DEBUG,  Console::No },
@@ -534,6 +578,15 @@ public:
         }
         handler->PSendSysMessage("mod-dnd: difficulty - creatures' hit points {}%, talk checks {}% (100: as written).",
             DifficultyHpPct(), DifficultyDcPct());
+        return true;
+    }
+
+    // .dnd mailall <item> <count> <merchant entry>: a delivery to every character, from that merchant
+    static bool HandleMailAll(ChatHandler* handler, uint32 item, uint32 count, uint32 sender)
+    {
+        uint32 sent = MailEveryone(item, count, sender);
+        handler->PSendSysMessage(sent ? "mod-dnd: mailed {} character(s)." : "mod-dnd: nothing sent (item, count 1-12, merchant?).",
+            sent);
         return true;
     }
 
@@ -983,6 +1036,7 @@ void Addmod_dndScripts()
     new DndPlayerScript();
     new DndMovementScript();
     new DndUnitScript();
+    new DndMountScript();
     new npc_dnd_combatant_script();
     new DndTownsfolkScript();
     new DndPacketScript();

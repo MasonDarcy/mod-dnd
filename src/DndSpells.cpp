@@ -277,6 +277,8 @@ namespace Dnd
             return COST_BONUS;
         if (GetBeastForm(id) && IsSubclass(p, "Moon"))
             return COST_BONUS;               // Combat Wild Shape
+        if (IsGrenade(id) && IsSubclass(p, "Thief") && Level(p) >= 3)
+            return COST_BONUS;               // Fast Hands: using an object (a flask thrown) is a Bonus Action
         if (base == COST_ACTION && IsSpellAction(id) && (MetaArmed(p, "quicken") || CastHas(p, id, "quicken")))
             return COST_BONUS;
         return base;
@@ -420,6 +422,7 @@ namespace Dnd
         return c && c->concentration == spell;
     }
 
+    static bool PackBeside(Unit* attacker, Unit* target);
     static bool sLongRange = false;          // a throw past its normal range: disadvantage (ThrowFromBag)
     static int AttackAdv(Unit* attacker, Unit* target, bool melee, std::string& why)
     {
@@ -534,6 +537,22 @@ namespace Dnd
         {
             --adv;
             why += " blurred: disadvantage;";
+        }
+        // its tricks (tools/tricks.py): Pack Tactics; Reckless - its own melee attacks, and attacks against it
+        if (TrickOf(attacker, "pack") && PackBeside(attacker, target))
+        {
+            ++adv;
+            why += " Pack Tactics: advantage;";
+        }
+        if (melee && TrickOf(attacker, "reckless"))
+        {
+            ++adv;
+            why += " reckless: advantage;";
+        }
+        if (attacker->IsPlayer() && TrickOf(target, "reckless"))
+        {
+            ++adv;
+            why += " it fights recklessly: advantage;";
         }
         if (Combatant* fc = CombatantOf(attacker->GetGUID()); fc && fc->afraid)
         {
@@ -732,6 +751,13 @@ namespace Dnd
             Why(hitWhy, "Bardic Inspiration", bi);
             hit = r.total >= ac;
         }
+        if (pc && !hit && SpendHeroic(pc, "attack"))
+        {
+            r = RollD20(bonus, adv);             // Inspiration: the miss rolled again
+            r.text += " (Inspiration: rolled again)";
+            crit = r.natural >= critMin;
+            hit = crit || (r.natural != 1 && r.total >= ac);
+        }
         if (hit && !crit && !attacker->IsPlayer() && target->IsPlayer())
             if (Encounter* ce = EncounterOf(target->GetGUID()))
                 for (Combatant& bc : ce->order)
@@ -751,12 +777,22 @@ namespace Dnd
                     hit = r.total >= ac;
                     break;
                 }
+        // Parry (a creature's trick): once a round, a melee hit that its AC + N would turn aside
+        if (hit && !crit && melee && attacker->IsPlayer())
+            if (CreatureTrick const* pt = TrickOf(target, "parry"))
+                if (Combatant* pc2 = CombatantOf(target->GetGUID()); pc2 && !pc2->reactionUsed && r.total < ac + pt->n)
+                {
+                    pc2->reactionUsed = true;
+                    r.text += Acore::StringFormat(" - parried (AC {} + {})", ac, pt->n);
+                    WhyNote(hitWhy, Acore::StringFormat("parried: +{} AC", pt->n));
+                    hit = false;
+                }
         if (ward && !hit)
             ward->entropic = attacker->GetGUID();
         if (hit && melee)
             if (Combatant* held = CombatantOf(target->GetGUID()))
-                if (held->held && attacker->GetExactDist(target) <= 2.f)
-                    crit = true;                 // a paralysed creature: melee hits from close by are critical
+                if (held->held && attacker->GetExactDist(target) <= MeleeRange(attacker, target) + 0.5f)
+                    crit = true;                 // a paralysed creature: a melee hit from within normal reach is critical
         if (hit && pc && IsSubclass(pc, "Assassin"))
             if (Combatant* tsc = CombatantOf(target->GetGUID()); tsc && tsc->surprised)
                 crit = true;                     // Assassinate: a surprised foe takes a critical hit
@@ -908,12 +944,30 @@ namespace Dnd
     }
 
     // saving throw against a DC; returns true when the target saves
+    // Countercharm (a bard of level 6, within 9 m - the bard too): advantage on saves against being frightened or charmed
+    static bool Countercharmed(Player* p, std::string const& what)
+    {
+        static char const* const kinds[] = { "Fear", "Roar", "Hypnotic Pattern", "Command", "Hideous Laughter",
+            "Dissonant Whispers", "Phantasmal Killer", "Charm" };
+        if (std::none_of(std::begin(kinds), std::end(kinds), [&](char const* k) { return what.find(k) != std::string::npos; }))
+            return false;
+        bool found = false;
+        p->GetMap()->DoForAllPlayers([&](Player* o)
+        {
+            if (!found && IsClass(o, CLASS_BARD) && Level(o) >= 6 && o->IsAlive() && !IsDowned(o) && o->GetExactDist(p) <= 9.f)
+                found = true;
+        });
+        return found;
+    }
+
     static bool SavingThrow(Unit* caster, Unit* target, Ability a, int dc, bool magic, std::string const& what, bool poison = false,
         bool extraAdv = false)
     {
         int adv = SaveAdvantage(target, a, magic, poison) || extraAdv ? 1 : 0;
         if (Player* rp = target->ToPlayer(); rp && RacialSaveAdvantage(rp, a, what, poison))
             adv = 1;                             // racial: Fey Ancestry, Duergar Resilience, Brave...
+        if (Player* cp = target->ToPlayer(); cp && Countercharmed(cp, what))
+            adv = 1;                             // Countercharm: a bard's music, against fear and charms
         Player* pcaster = caster ? caster->ToPlayer() : nullptr;
         if (pcaster && sCurSpell && CastHas(pcaster, sCurSpell, "heighten"))
             --adv;                               // Heightened Spell: the first save is at disadvantage
@@ -971,6 +1025,12 @@ namespace Dnd
             int bi = SpendInspiration(tp, "the save");
             r.total += bi;
             r.text += Acore::StringFormat(" + {} (Bardic Inspiration) = {}", bi, r.total);
+            ok = r.total >= dc;
+        }
+        if (Player* tp = target->ToPlayer(); tp && !ok && SpendHeroic(tp, "save"))
+        {
+            r = RollD20(SaveBonus(target, a) - (slowSave ? 2 : 0), adv);   // Inspiration: the failed save rolled again
+            r.text += " (Inspiration: rolled again)";
             ok = r.total >= dc;
         }
         // "RS^target^ability^what^d20^bonus^dc^saved^adv^targetIsPlayer"
@@ -1069,6 +1129,69 @@ namespace Dnd
         return saved;
     }
 
+    // ------------------------------------------------------------------ falling
+    // 1d6 Bludgeoning for every 9 m fallen, 20d6 at most (5e's 1d6 a 3 m hit too hard among WoW's cliffs). It goes
+    // through the engine like any damage, so a fall can drop a player (or kill one outright) and kill a creature shoved
+    // off a ledge (`by`, the one who shoved it, has the kill). WoW's own fall damage is held at the gate as ever.
+    constexpr float FALL_STEP = 9.f;
+    int FallDice(float drop) { return std::clamp(int(drop / FALL_STEP), 0, 20); }
+
+    void FallDamage(Unit* u, float drop, Unit* by)
+    {
+        int n = FallDice(drop);
+        if (!n || !u || !u->IsAlive())
+            return;
+        std::string detail;
+        int dmg = Dice{ n, 6, 0 }.Roll(false, detail);
+        Narrate(u, by, Acore::StringFormat("{} falls {:.0f} m: {} = |cffffffff{}|r Bludgeoning", Who(u), drop, detail, dmg));
+        DamageCtx d;
+        d.attacker = by;
+        d.victim = u;
+        d.amount = dmg;
+        d.type = DMG_BLUDGEONING;
+        ApplyDamage(d);
+    }
+
+    // a player's own falls, from their movement: the highest point since they left the ground, against where they land
+    // (in water there's no landing, and no damage). Only a real fall counts: a landing far from where the fall began, or
+    // long after (a teleport - a raise at the graveyard, a hearth, a summons), or while dead or down, is forgotten.
+    struct FallStart { float x, y, top; uint32 ms; };
+    static std::unordered_map<ObjectGuid, FallStart> sFallTop;
+    void PlayerFallMove(Player* p, MovementInfo const& info, uint32 opcode)
+    {
+        Position const& pos = info.pos;
+        if (!p->IsAlive() || IsDowned(p))
+        {
+            sFallTop.erase(p->GetGUID());
+            return;
+        }
+        uint32 now = GameTime::GetGameTimeMS().count();
+        if (opcode == MSG_MOVE_FALL_LAND)
+        {
+            auto itr = sFallTop.find(p->GetGUID());
+            if (itr == sFallTop.end())
+                return;
+            FallStart f = itr->second;
+            sFallTop.erase(itr);
+            float drop = f.top - pos.GetPositionZ();
+            float across = std::hypot(pos.GetPositionX() - f.x, pos.GetPositionY() - f.y);
+            if (across > 40.f || now - f.ms > 15000)
+                return;                          // not a fall: moved there some other way
+            if (!p->IsGameMaster() && !p->IsInFlight() && !p->HasFeatherFallAura() && !p->HasHoverAura() && !p->HasFlyAura())
+                FallDamage(p, drop, nullptr);
+            return;
+        }
+        if (info.HasMovementFlag(MovementFlags(MOVEMENTFLAG_FALLING | MOVEMENTFLAG_FALLING_FAR)))
+        {
+            auto [itr, fresh] = sFallTop.try_emplace(p->GetGUID(), FallStart{ pos.GetPositionX(), pos.GetPositionY(),
+                pos.GetPositionZ(), now });
+            if (!fresh)
+                itr->second.top = std::max(itr->second.top, pos.GetPositionZ());
+        }
+        else
+            sFallTop.erase(p->GetGUID());
+    }
+
     // a shove's worth of push straight away from 'from' (Pushing Attack, Shove, Repelling Blast)
     // a shove's flight to (x, y, z); a player in a fight may be moved off their turn this way (OnPlayerMoved lets it).
     // The one shoved keeps facing `facing` (whoever pushed it) - a jump spline otherwise turns it to face where it
@@ -1080,8 +1203,18 @@ namespace Dnd
             tc->ignoreMoveUntil = GameTime::GetGameTimeMS().count() + 1500;
             tc->lastPos.Relocate(x, y, z);
         }
+        float drop = target->GetPositionZ() - z;
         target->GetMotionMaster()->Clear();
         target->GetMotionMaster()->MoveJump(x, y, z, 12.f, 4.f, 0, facing);
+        // shoved off a ledge: the fall hurts once it lands (a player's own landing is measured from their movement)
+        if (!target->IsPlayer() && FallDice(drop))
+        {
+            ObjectGuid by = facing ? facing->GetGUID() : ObjectGuid::Empty;
+            target->m_Events.AddEventAtOffset([target, by, drop]()
+            {
+                FallDamage(target, drop, by.IsEmpty() ? nullptr : ObjectAccessor::GetUnit(*target, by));
+            }, 1s);
+        }
     }
 
     static void PushAway(Unit* from, Unit* target, float dist)
@@ -1615,6 +1748,15 @@ namespace Dnd
         return ok;
     }
 
+    // a healing potion (spell_dnd_potion): thrown to a friend from the throw bar
+    static uint32 PotionSpellOf(ItemTemplate const* t)
+    {
+        for (auto const& sp : t->Spells)
+            if (sp.SpellId == 439 || sp.SpellId == 440 || sp.SpellId == 2024)
+                return uint32(sp.SpellId);
+        return 0;
+    }
+
     static uint32 GrenadeSpellOf(ItemTemplate const* t)
     {
         for (auto const& s : t->Spells)
@@ -1633,7 +1775,7 @@ namespace Dnd
             if (!it)
                 return;
             ItemTemplate const* t = it->GetTemplate();
-            if (sJunk.count(t->ItemId) || ThrowableTemplate(t) || GrenadeSpellOf(t))
+            if (sJunk.count(t->ItemId) || ThrowableTemplate(t) || GrenadeSpellOf(t) || PotionSpellOf(t))
                 have[t->ItemId] += it->GetCount();
         };
         for (uint8 s = INVENTORY_SLOT_ITEM_START; s < INVENTORY_SLOT_ITEM_END; ++s)
@@ -1662,6 +1804,8 @@ namespace Dnd
                 int sides = std::max(1, int(t->Damage[0].DamageMax) / n);
                 parts.push_back(Acore::StringFormat("{}:{}:w:{}d{}::{:.0f}:{:.0f}:0:", entry, count, n, sides, r, l));
             }
+            else if (PotionSpellOf(t))
+                parts.push_back(Acore::StringFormat("{}:{}:p:::18:18:100:", entry, count));
             else
                 parts.push_back(Acore::StringFormat("{}:{}:g:::18:18:100:", entry, count));
         }
@@ -1714,7 +1858,20 @@ namespace Dnd
 
     void ThrowFromBag(Player* p, std::string const& what)
     {
+        DismountPlayer(p);
         Unit* target = p->GetSelectedUnit();
+        if (Item* potion = what != "main" ? FirstItem(p, uint32(std::strtoul(what.c_str(), nullptr, 10))) : nullptr)
+            if (uint32 spell = PotionSpellOf(potion->GetTemplate()))
+            {
+                // a healing potion: to the friend targeted (spell_dnd_potion throws it - the catch roll, the range, the cost)
+                if (!target || target == p || !target->IsPlayer() || target->IsHostileTo(p))
+                {
+                    Error(p, "Target the friend you want to throw it to.");
+                    return;
+                }
+                p->CastSpell(p, spell, false, potion);
+                return;
+            }
         if (!target || target == p || !target->IsAlive() || target->IsPlayer())
         {
             Error(p, "Target what you want to hit first.");
@@ -1758,6 +1915,18 @@ namespace Dnd
             Error(p, "You're down - you can't act.");
             return;
         }
+        // (first: a throw that couldn't reach does nothing at all - out of a fight it mustn't start one)
+        float dist = p->GetExactDist(target);
+        if (dist > longRange + target->GetCombatReach())
+        {
+            Error(p, Acore::StringFormat("Out of range: {:.0f} m - it carries {:.0f} m at most.", dist, longRange));
+            return;
+        }
+        if (!p->IsWithinLOSInMap(target))
+        {
+            Error(p, "You can't see it from here.");
+            return;
+        }
         if (!InCombat(p))
         {
             // out of a fight: a throw at a group starts it (you act on your turn, like anyone joining one)
@@ -1782,17 +1951,6 @@ namespace Dnd
         if (!extra && !CanPay(p, COST_ACTION, why))
         {
             Error(p, why);
-            return;
-        }
-        float dist = p->GetExactDist(target);
-        if (dist > longRange + target->GetCombatReach())
-        {
-            Error(p, Acore::StringFormat("Too far: {:.0f} m - it carries {:.0f} m at most.", dist, longRange));
-            return;
-        }
-        if (!p->IsWithinLOSInMap(target))
-        {
-            Error(p, "You can't see it from here.");
             return;
         }
         std::string name = weapon ? t->Name1 : junk->second.name;
@@ -1938,6 +2096,304 @@ namespace Dnd
     }
 
     bool IsThrownGlint(GameObject* go) { return go && go->GetEntry() == THROWN_ENTRY; }
+
+
+    // ---------------------------------------------------------------- creature tricks (tools/tricks.py)
+    // What makes one creature fight differently from another, beyond its attacks and spells: 5e monster traits and
+    // actions, each with a save where it does something to you.
+    //   passive    pack (advantage with a friend beside its target), reckless (advantage on its melee attacks, and on
+    //              attacks against it), parry:N (once a round, +N AC turns a melee hit into a miss), regen:N (heals N at
+    //              the start of its turn unless fire or acid hurt it since), fortitude (undead: CON save DC 5 + the
+    //              damage to stay up at 1 hit point - not against radiant or a critical hit)
+    //   on a hit   trip:DC (STR save or prone), pounce:DC:dice (after running 6 m or more: the dice more, and STR save
+    //              or prone), grab:DC (STR save or restrained - a STR save each turn breaks it), paralyze:DC (once a fight:
+    //              CON save or it loses its next turn)
+    //   its Action roar:DC (once a fight: everyone within 9 m, WIS save or frightened), breath:dice:type:DC:radius
+    //              (recharge 5-6: a burst at its target, DEX save for half), web:DC / net:DC (recharge 5-6, up to 12 m:
+    //              DEX save or restrained), sand:DC (once a fight, close by: CON save or blinded until its next turn),
+    //              shove:DC (now and then, beside you: STR save or prone)
+    //   a bonus    potion:dice (once a fight, under half its hit points: it drinks)
+    static char const* const TRICK_KINDS[] = { "pack", "reckless", "parry", "regen", "fortitude", "trip", "pounce", "grab",
+        "paralyze", "roar", "breath", "web", "net", "sand", "shove", "potion" };
+    static char const* const TRICK_NAMES[] = { "Pack Tactics", "Reckless", "Parry", "Regeneration", "Undead Fortitude", "Trip",
+        "Pounce", "Grab", "Paralysing Touch", "Terrifying Roar", "Breath Weapon", "Web", "Net", "Sand in the Eyes", "Shove",
+        "Healing Potion" };
+
+    static int TrickIndex(std::string const& kind)
+    {
+        for (int i = 0; i < int(std::size(TRICK_KINDS)); ++i)
+            if (kind == TRICK_KINDS[i])
+                return i;
+        return -1;
+    }
+
+    bool IsTrickKind(std::string const& kind) { return TrickIndex(kind) >= 0; }
+
+    CreatureTrick const* TrickOf(Unit* u, char const* kind)
+    {
+        Creature* c = u ? u->ToCreature() : nullptr;
+        if (!c)
+            return nullptr;
+        for (CreatureTrick const& t : StatsOrDefault(c).tricks)
+            if (t.kind == kind)
+                return &t;
+        return nullptr;
+    }
+
+    std::string TrickNames(Creature* c)
+    {
+        std::string out;
+        for (CreatureTrick const& t : StatsOrDefault(c).tricks)
+            if (int i = TrickIndex(t.kind); i >= 0)
+                out += (out.empty() ? "" : ", ") + std::string(TRICK_NAMES[i]);
+        return out;
+    }
+
+    static bool TrickSpent(Combatant const& c, char const* kind) { return c.trickSpent & (1u << TrickIndex(kind)); }
+    static void SpendTrick(Combatant& c, char const* kind) { c.trickSpent |= 1u << TrickIndex(kind); }
+
+    // a creature's ally beside the target (Pack Tactics)
+    static bool PackBeside(Unit* attacker, Unit* target)
+    {
+        Encounter* e = EncounterOf(attacker->GetGUID());
+        if (!e)
+            return false;
+        for (Combatant const& o : e->order)
+            if (!o.player && !o.gone && o.alive && o.guid != attacker->GetGUID())
+                if (Unit* u = e->GetUnit(o); u && u->IsAlive() && u->GetExactDist(target) <= MeleeRange(u, target))
+                    return true;
+        return false;
+    }
+
+    // a hit landed in melee: the creature's riders (after its venom)
+    static void TrickOnHit(Unit* attacker, Unit* target)
+    {
+        if (!attacker || !target || !target->IsAlive() || !attacker->ToCreature())
+            return;
+        Combatant* me = CombatantOf(attacker->GetGUID());
+        Combatant* tc = CombatantOf(target->GetGUID());
+        if (!me || !tc)
+            return;
+        if (CreatureTrick const* t = TrickOf(attacker, "pounce"); t && me->movedThisTurn >= 6.f)
+        {
+            std::string detail;
+            int extra = t->dice.Roll(false, detail);
+            Narrate(attacker, target, Acore::StringFormat("   {} |cffff8000pounces|r from a running start: {} = |cffffffff{}|r more.",
+                Who(attacker), detail, extra));
+            DamageCtx d;
+            d.attacker = attacker;
+            d.victim = target;
+            d.amount = extra;
+            d.type = StatsOrDefault(attacker->ToCreature()).melee.type;
+            d.melee = true;
+            ApplyDamage(d);
+            if (target->IsAlive() && !tc->prone && !SavingThrow(attacker, target, STR, t->dc, false, "Pounce"))
+                KnockProne(attacker, target);
+            me->movedThisTurn = 0.f;             // (once a turn)
+        }
+        if (CreatureTrick const* t = TrickOf(attacker, "trip"); t && target->IsAlive() && !tc->prone &&
+            !SavingThrow(attacker, target, STR, t->dc, false, "Trip"))
+            KnockProne(attacker, target);
+        if (CreatureTrick const* t = TrickOf(attacker, "grab"); t && target->IsAlive() && !tc->restrained &&
+            !SavingThrow(attacker, target, STR, t->dc, false, "Grab"))
+        {
+            tc->restrained = true;
+            tc->restrainedBy = attacker->GetGUID();
+            Narrate(attacker, target, Acore::StringFormat("   {} has {} in its grip: |cffff8000Restrained|r (a STR save each turn to break "
+                "free).", Who(attacker), Who(target)));
+        }
+        if (CreatureTrick const* t = TrickOf(attacker, "paralyze"); t && target->IsAlive() && !TrickSpent(*me, "paralyze"))
+        {
+            SpendTrick(*me, "paralyze");
+            if (!SavingThrow(attacker, target, CON, t->dc, false, "Paralysing Touch"))
+            {
+                tc->stunned = std::max<uint8>(tc->stunned, 1);
+                Narrate(attacker, target, Acore::StringFormat("   {}'s limbs lock: |cffffff40Paralysed|r - {} loses their next turn.",
+                    Who(target), Who(target)));
+            }
+        }
+        if (Encounter* e = EncounterOf(target->GetGUID()))
+            PushOrder(*e);
+    }
+
+    // Undead Fortitude: a blow that would drop it - CON save DC 5 + the damage, and it stays up at 1 (true: it does)
+    bool TrickFortitude(Creature* c, int amount, DmgType type, bool crit)
+    {
+        if (!TrickOf(c, "fortitude") || type == DMG_RADIANT || crit)
+            return false;
+        return SavingThrow(c, c, CON, 5 + amount, false, "Undead Fortitude");
+    }
+
+    // the start of its turn: regeneration and the recharges (a creature); a grip whose holder is gone lets go (anyone)
+    void TrickTurnStart(Encounter& e, Combatant& c, Unit* u)
+    {
+        if (c.restrained && !c.restrainedBy.IsEmpty() && c.restrainedBy.IsCreature())
+        {
+            Combatant* hc = e.Find(c.restrainedBy);
+            Unit* holder = hc && hc->alive && !hc->gone ? e.GetUnit(*hc) : nullptr;
+            if (!holder || !holder->IsAlive())
+            {
+                c.restrained = false;
+                c.restrainedBy.Clear();
+                Narrate(u, nullptr, Acore::StringFormat("   {} is free of the grip.", Who(u)));
+            }
+        }
+        Creature* cr = u->ToCreature();
+        if (!cr)
+            return;
+        c.movedThisTurn = 0.f;
+        for (char const* kind : { "breath", "web", "net" })
+            if (TrickOf(cr, kind) && TrickSpent(c, kind) && D(6) >= 5)
+            {
+                c.trickSpent &= ~(1u << TrickIndex(kind));
+                Narrate(cr, nullptr, Acore::StringFormat("   {}'s {} is ready again.", Who(cr), TRICK_NAMES[TrickIndex(kind)]));
+            }
+        if (CreatureTrick const* t = TrickOf(cr, "regen"); t && cr->IsAlive() && cr->GetHealth() < cr->GetMaxHealth())
+        {
+            if (c.regenBlocked)
+                Narrate(cr, nullptr, Acore::StringFormat("   {}'s burns don't close: no regeneration this turn.", Who(cr)));
+            else
+            {
+                uint32 heal = std::min<uint32>(uint32(t->n), cr->GetMaxHealth() - cr->GetHealth());
+                cr->SetHealth(cr->GetHealth() + heal);
+                Narrate(cr, nullptr, Acore::StringFormat("   {}'s wounds knit closed: |cff80ff80+{}|r hit points (Regeneration).",
+                    Who(cr), heal));
+            }
+        }
+        c.regenBlocked = false;
+    }
+
+    // a bonus, before it acts: a potion when it's hurt
+    void TrickBonus(Encounter& e, Creature* cr)
+    {
+        Combatant* me = e.Find(cr->GetGUID());
+        CreatureTrick const* t = TrickOf(cr, "potion");
+        if (!me || !t || TrickSpent(*me, "potion") || cr->GetHealth() * 2 >= cr->GetMaxHealth())
+            return;
+        SpendTrick(*me, "potion");
+        std::string detail;
+        uint32 heal = std::min<uint32>(uint32(t->dice.Roll(false, detail)), cr->GetMaxHealth() - cr->GetHealth());
+        cr->SetHealth(cr->GetHealth() + heal);
+        cr->HandleEmoteCommand(EMOTE_ONESHOT_EAT);
+        Narrate(cr, nullptr, Acore::StringFormat("{} gulps down a healing potion (Bonus Action): {} = |cff80ff80{}|r hit points.",
+            Who(cr), detail, heal));
+        PushOrder(e);
+    }
+
+    // its Action, if a trick suits better than an attack this turn (true: it used one)
+    bool CreatureTrickAct(Encounter& e, Creature* cr, Unit* target)
+    {
+        Combatant* me = e.Find(cr->GetGUID());
+        Combatant* tc = target ? e.Find(target->GetGUID()) : nullptr;
+        if (!me || !tc || StatsOrDefault(cr).tricks.empty())
+            return false;
+        float dist = cr->GetExactDist(target);
+        bool beside = dist <= MeleeRange(cr, target) + 0.5f;
+        auto players = [&](Position const& at, float r)
+        {
+            std::vector<Unit*> out;
+            for (Combatant const& o : e.order)
+                if (o.player && !o.gone && o.alive && !o.downed)
+                    if (Unit* u = e.GetUnit(o); u && u->IsAlive() && u->GetExactDist2d(&at) <= r)
+                        out.push_back(u);
+            return out;
+        };
+        // a roar: once, as soon as there's anyone to frighten
+        if (CreatureTrick const* t = TrickOf(cr, "roar"); t && !TrickSpent(*me, "roar"))
+        {
+            std::vector<Unit*> within = players(cr->GetPosition(), 9.f);
+            if (!within.empty())
+            {
+                SpendTrick(*me, "roar");
+                cr->HandleEmoteCommand(EMOTE_ONESHOT_ROAR);
+                Narrate(cr, nullptr, Acore::StringFormat("{} lets out a |cffff8000terrifying roar|r!", Who(cr)));
+                for (Unit* u : within)
+                    if (Combatant* oc = CombatantOf(u->GetGUID()); oc && !oc->afraid && !SavingThrow(cr, u, WIS, t->dc, false, "Roar"))
+                    {
+                        oc->afraid = true;
+                        oc->afraidBy = cr->GetGUID();
+                        Narrate(cr, u, Acore::StringFormat("   {} is |cffc080ffFrightened|r: disadvantage on attacks (a WIS save each turn ends "
+                            "it).", Who(u)));
+                    }
+                PushOrder(e);
+                return true;
+            }
+        }
+        // a breath weapon: whenever it's charged and the target is within 9 m
+        if (CreatureTrick const* t = TrickOf(cr, "breath"); t && !TrickSpent(*me, "breath") && dist <= 9.f && cr->IsWithinLOSInMap(target))
+        {
+            SpendTrick(*me, "breath");
+            cr->HandleEmoteCommand(EMOTE_ONESHOT_ROAR);
+            Narrate(cr, target, Acore::StringFormat("{} |cffff8000breathes|r {} at {}!", Who(cr), DmgTypeNames[t->type], Who(target)));
+            for (Unit* u : players(target->GetPosition(), t->radius))
+            {
+                bool saved = SavingThrow(cr, u, DEX, t->dc, false, "Breath Weapon");
+                std::string detail;
+                int dmg = t->dice.Roll(false, detail);
+                if (saved)
+                    dmg /= 2;
+                Narrate(cr, u, Acore::StringFormat("   {}: {} = |cffffffff{}|r {}{}", Who(u), detail, dmg, DmgTypeNames[t->type],
+                    saved ? " (half)" : ""));
+                DamageCtx d;
+                d.attacker = cr;
+                d.victim = u;
+                d.amount = dmg;
+                d.type = t->type;
+                ApplyDamage(d);
+            }
+            PushOrder(e);
+            return true;
+        }
+        // a web or a net: charged, a target not already held, within 12 m
+        for (char const* kind : { "web", "net" })
+            if (CreatureTrick const* t = TrickOf(cr, kind); t && !TrickSpent(*me, kind) && !tc->restrained && dist <= 12.f &&
+                cr->IsWithinLOSInMap(target) && D(10) <= 7)
+            {
+                SpendTrick(*me, kind);
+                bool web = kind[0] == 'w';
+                cr->HandleEmoteCommand(web ? EMOTE_ONESHOT_SPELL_CAST : EMOTE_ONESHOT_ATTACK_THROWN);
+                Narrate(cr, target, Acore::StringFormat("{} {} at {}.", Who(cr), web ? "spits a sticky web" : "flings a weighted net",
+                    Who(target)));
+                if (!SavingThrow(cr, target, DEX, t->dc, false, web ? "Web" : "Net"))
+                {
+                    tc->restrained = true;
+                    tc->restrainedBy = cr->GetGUID();
+                    Narrate(cr, target, Acore::StringFormat("   {} is |cffff8000Restrained|r (a STR save each turn to tear free).",
+                        Who(target)));
+                }
+                PushOrder(e);
+                return true;
+            }
+        // sand in the eyes: once, close in, half the time
+        if (CreatureTrick const* t = TrickOf(cr, "sand"); t && !TrickSpent(*me, "sand") && dist <= 3.f && !tc->blinded && D(2) == 1)
+        {
+            SpendTrick(*me, "sand");
+            cr->HandleEmoteCommand(EMOTE_ONESHOT_ATTACK_THROWN);
+            Narrate(cr, target, Acore::StringFormat("{} flings a fistful of grit at {}'s eyes.", Who(cr), Who(target)));
+            if (!SavingThrow(cr, target, CON, t->dc, false, "Sand in the Eyes"))
+            {
+                tc->blinded = true;
+                tc->blindSave = false;
+                tc->blindedBy = cr->GetGUID();
+                Narrate(cr, target, Acore::StringFormat("   {} is |cffc0c0c0Blinded|r until its next turn.", Who(target)));
+            }
+            PushOrder(e);
+            return true;
+        }
+        // a shove: beside a target still on its feet, now and then
+        if (CreatureTrick const* t = TrickOf(cr, "shove"); t && beside && !tc->prone && D(3) == 1)
+        {
+            cr->HandleEmoteCommand(EMOTE_ONESHOT_ATTACK_UNARMED);
+            Narrate(cr, target, Acore::StringFormat("{} throws its weight against {}.", Who(cr), Who(target)));
+            if (!SavingThrow(cr, target, STR, t->dc, false, "Shove"))
+                KnockProne(cr, target);
+            else
+                Narrate(cr, target, Acore::StringFormat("   {} keeps their feet.", Who(target)));
+            PushOrder(e);
+            return true;
+        }
+        return false;
+    }
 
     // magic gear on a weapon hit: extra dice (bane ones only against their creature type), a condition with a save, and a
     // little healing on a kill
@@ -2165,17 +2621,22 @@ namespace Dnd
 
     bool IsCreatureMissile(uint32 id) { return id >= SPELL_CREATURE_THROW && id <= SPELL_CREATURE_GUN; }
 
-    // ------------------------------------------------------------------ buffs cast before a fight
-    // Bless, Shield of Faith, Haste... live on the fight's Combatant, so cast outside a fight they used to say "X is
-    // blessed" and do nothing. Now they're kept here - on whom, by whom, until when (a minute; Death Ward 8 hours, as in
-    // 5e) - with what each caster is concentrating on, and handed to the Combatant when that player joins a fight
-    // (ApplyPreBuffs, from MakeCombatant). A concentration buff lasts while its caster holds that same spell.
-    struct PreBuff { uint32 spell; ObjectGuid caster; uint32 until; };
-    static std::unordered_map<ObjectGuid, std::vector<PreBuff>> sPreBuffs;                  // target -> buffs
-    static std::unordered_map<ObjectGuid, std::pair<uint32, uint32>> sPreConcentration;    // caster -> spell, until
-    static uint32 PreNow() { return GameTime::GetGameTimeMS().count(); }
+    static char const* SpellName(uint32 id);
 
-    // the buff icon each one shows (the fight's status auras), so it's there to see before the fight too
+    // ------------------------------------------------------------------ buffs that last some fights
+    // Bless, Shield of Faith, Haste... live on the fight's Combatant. Between fights they're kept here - on whom, by whom,
+    // how many fights are left (BUFF_FIGHTS, counting the one they're cast in or carried into; Death Ward until it's
+    // used) - with what each caster is concentrating on. They're handed to the Combatant when that player joins a fight
+    // (ApplyPreBuffs, from MakeCombatant) and taken back, a fight fewer, when it ends (CarryBuffs, from Cleanup); a long
+    // rest ends them all (ForgetBuffs, from LongRest). A concentration buff lasts while its caster holds that same spell -
+    // casting another concentration spell, or losing it in a fight, ends it. Their icons show the fights left.
+    constexpr uint8 BUFF_FIGHTS = 3;
+    constexpr uint8 UNTIL_REST = 255;
+    struct PreBuff { uint32 spell; ObjectGuid caster; uint8 fights; };
+    static std::unordered_map<ObjectGuid, std::vector<PreBuff>> sPreBuffs;    // target -> buffs
+    static std::unordered_map<ObjectGuid, uint32> sPreConcentration;          // caster -> the buff spell they hold
+
+    // the buff icon each one shows (the fight's status auras), so it's there to see between fights too
     static uint32 PreBuffStatus(uint32 spell)
     {
         switch (spell)
@@ -2192,16 +2653,35 @@ namespace Dnd
         }
     }
 
-    // a status icon with a countdown (the status auras themselves last until removed)
-    static void ShowTimedStatus(Unit* u, uint32 status, uint32 ms)
+    // a status icon between fights, its stack count the fights left (none for "until a long rest")
+    static void ShowBuffStatus(Unit* u, uint32 status, uint8 fights)
     {
         if (!u || !status)
             return;
         u->RemoveAurasDueToSpell(status);
         if (Aura* a = u->AddAura(status, u))
+            if (fights != UNTIL_REST && fights > 1)
+                a->SetStackAmount(fights);
+    }
+
+    // every buff a caster's concentration holds up ends (another concentration spell, a long rest)
+    static void DropBuffsOf(ObjectGuid caster, uint32 spell)
+    {
+        for (auto itr = sPreBuffs.begin(); itr != sPreBuffs.end();)
         {
-            a->SetMaxDuration(int32(ms));
-            a->SetDuration(int32(ms));
+            auto& v = itr->second;
+            for (auto b = v.begin(); b != v.end();)
+            {
+                if (b->caster == caster && b->spell == spell)
+                {
+                    if (Player* t = ObjectAccessor::FindPlayer(itr->first); t && !CombatantOf(itr->first))
+                        t->RemoveAurasDueToSpell(PreBuffStatus(b->spell));
+                    b = v.erase(b);
+                }
+                else
+                    ++b;
+            }
+            itr = v.empty() ? sPreBuffs.erase(itr) : std::next(itr);
         }
     }
 
@@ -2210,57 +2690,54 @@ namespace Dnd
     static void NotePreConcentration(Player* caster, uint32 spell)
     {
         auto old = sPreConcentration.find(caster->GetGUID());
-        if (old != sPreConcentration.end() && old->second.first != spell)
-            for (auto& [target, buffs] : sPreBuffs)
-                for (PreBuff const& b : buffs)
-                    if (b.caster == caster->GetGUID() && b.spell == old->second.first)
-                        if (Player* t = ObjectAccessor::FindPlayer(target); t && !CombatantOf(target))
-                            t->RemoveAurasDueToSpell(PreBuffStatus(b.spell));
-        sPreConcentration[caster->GetGUID()] = { spell, PreNow() + 60 * IN_MILLISECONDS };
-        ShowTimedStatus(caster, STATUS_CONCENTRATING, 60 * IN_MILLISECONDS);
+        if (old != sPreConcentration.end() && old->second != spell)
+            DropBuffsOf(caster->GetGUID(), old->second);
+        sPreConcentration[caster->GetGUID()] = spell;
+        ShowBuffStatus(caster, STATUS_CONCENTRATING, UNTIL_REST);
+    }
+
+    // a buff laid on someone (in a fight or out of one): it starts its count afresh
+    static void RecordBuff(Player* caster, Unit* target, uint32 spell)
+    {
+        if (!target || !target->IsPlayer())
+            return;
+        std::vector<PreBuff>& v = sPreBuffs[target->GetGUID()];
+        v.erase(std::remove_if(v.begin(), v.end(), [&](PreBuff const& b) { return b.spell == spell; }), v.end());
+        v.push_back({ spell, caster->GetGUID(), spell == SPELL_DEATH_WARD ? UNTIL_REST : BUFF_FIGHTS });
     }
 
     static void AddPreBuff(Player* caster, Unit* target, uint32 spell)
     {
         if (!target->IsPlayer())
             return;
-        uint32 ms = spell == SPELL_DEATH_WARD ? 8 * HOUR * IN_MILLISECONDS : 60 * IN_MILLISECONDS;
         if (IsConcentrationSpell(spell))
             NotePreConcentration(caster, spell);         // (first: a switch takes the old icons off)
-        std::vector<PreBuff>& v = sPreBuffs[target->GetGUID()];
-        v.erase(std::remove_if(v.begin(), v.end(), [&](PreBuff const& b) { return b.spell == spell; }), v.end());
-        v.push_back({ spell, caster->GetGUID(), PreNow() + ms });
-        ShowTimedStatus(target, PreBuffStatus(spell), ms);   // the buff icon, counting down its minute
+        RecordBuff(caster, target, spell);
+        ShowBuffStatus(target, PreBuffStatus(spell), spell == SPELL_DEATH_WARD ? UNTIL_REST : BUFF_FIGHTS);
     }
 
-    // (The notes and buffs stay until they run out - a second fight inside the minute gets them too, as in 5e; a
-    // concentration broken in a fight drops the caster's note: ForgetPreConcentration, from EndConcentration.)
+    // what a buff cast outside a fight lasts, for its line
+    static std::string BuffLasts()
+    {
+        return Acore::StringFormat(" (for the next {} fights, or until a long rest)", BUFF_FIGHTS);
+    }
+
     void ApplyPreBuffs(Combatant& c)
     {
-        uint32 now = PreNow();
-        if (auto pc = sPreConcentration.find(c.guid); pc != sPreConcentration.end())
-        {
-            if (pc->second.second > now && !c.concentration)
-                c.concentration = pc->second.first;         // still holding it as the fight starts
-            else if (pc->second.second <= now)
-                sPreConcentration.erase(pc);
-        }
+        if (auto pc = sPreConcentration.find(c.guid); pc != sPreConcentration.end() && !c.concentration)
+            c.concentration = pc->second;                // still holding it as the fight starts
         auto itr = sPreBuffs.find(c.guid);
         if (itr == sPreBuffs.end())
             return;
-        itr->second.erase(std::remove_if(itr->second.begin(), itr->second.end(), [now](PreBuff const& b) { return b.until <= now; }),
-            itr->second.end());
         for (PreBuff const& b : itr->second)
         {
-            if (b.until <= now)
-                continue;
             if (IsConcentrationSpell(b.spell))
             {
                 // the caster must still hold it: in the fight already (their Combatant), or about to join (the note)
                 Combatant const* by = CombatantOf(b.caster);
                 auto note = sPreConcentration.find(b.caster);
-                bool held = (by && by->concentration == b.spell) || (note != sPreConcentration.end() &&
-                    note->second.first == b.spell && note->second.second > now) || (b.caster == c.guid && c.concentration == b.spell);
+                bool held = (by && by->concentration == b.spell) || (note != sPreConcentration.end() && note->second == b.spell) ||
+                    (b.caster == c.guid && c.concentration == b.spell);
                 if (!held)
                     continue;
             }
@@ -2277,8 +2754,128 @@ namespace Dnd
                 default: break;
             }
         }
-        if (itr->second.empty())
+    }
+
+    // the fight is over: what's still on each player goes on, a fight fewer; what ended in it (a broken concentration,
+    // a used Death Ward, a fall) is gone. Runs after the fight's own icons are cleared, and puts the lasting ones back.
+    void CarryBuffs(Encounter& e)
+    {
+        // first the casters: a buff spell still held stays held between fights; anything else held ends with the fight
+        for (Combatant const& c : e.order)
+        {
+            if (!c.player || c.gone)
+                continue;
+            if (c.alive && !c.downed && c.concentration && PreBuffStatus(c.concentration) && ConcentrationLive(e, c))
+                sPreConcentration[c.guid] = c.concentration;
+            else
+                sPreConcentration.erase(c.guid);
+        }
+        for (Combatant const& c : e.order)
+        {
+            if (!c.player || c.gone)
+                continue;
+            Player* p = ObjectAccessor::FindPlayer(c.guid);
+            std::vector<PreBuff> before;
+            if (auto itr = sPreBuffs.find(c.guid); itr != sPreBuffs.end())
+            {
+                before = std::move(itr->second);
+                sPreBuffs.erase(itr);
+            }
+            std::vector<PreBuff> after;
+            auto keep = [&](uint32 spell, ObjectGuid by)
+            {
+                if (by.IsEmpty())
+                    return;
+                uint8 left = spell == SPELL_DEATH_WARD ? UNTIL_REST : BUFF_FIGHTS;
+                for (PreBuff const& b : before)
+                    if (b.spell == spell && (b.caster == by || spell == SPELL_DEATH_WARD))
+                        left = b.fights;                 // its count goes on
+                if (left != UNTIL_REST)
+                {
+                    if (left <= 1)
+                        return;                          // that was its last fight
+                    --left;
+                }
+                if (IsConcentrationSpell(spell))
+                {
+                    auto note = sPreConcentration.find(by);
+                    if (note == sPreConcentration.end() || note->second != spell)
+                        return;                          // its caster let it go
+                }
+                after.push_back({ spell, by, left });
+            };
+            if (c.alive && !c.downed)
+            {
+                keep(SPELL_BLESS, c.blessedBy);
+                keep(SPELL_SHIELD_OF_FAITH, c.faithBy);
+                keep(SPELL_SANCTUARY, c.sanctuaryBy);
+                keep(SPELL_HASTE, c.hastedBy);
+                keep(SPELL_GREATER_INVISIBILITY, c.invisibleBy);
+                keep(SPELL_STONESKIN, c.stoneskinBy);
+                keep(SPELL_HEROISM, c.heroismBy);
+                if (c.deathWard)
+                {
+                    ObjectGuid by = c.guid;
+                    for (PreBuff const& b : before)
+                        if (b.spell == SPELL_DEATH_WARD)
+                            by = b.caster;
+                    keep(SPELL_DEATH_WARD, by);
+                }
+            }
+            std::vector<std::string> ended;
+            for (PreBuff const& b : before)
+                if (std::none_of(after.begin(), after.end(), [&](PreBuff const& a) { return a.spell == b.spell; }) && b.fights == 1)
+                    ended.push_back(SpellName(b.spell));
+            if (!after.empty())
+                sPreBuffs[c.guid] = after;
+            if (!p)
+                continue;
+            for (PreBuff const& b : after)
+                ShowBuffStatus(p, PreBuffStatus(b.spell), b.fights);
+            if (sPreConcentration.count(c.guid))
+                ShowBuffStatus(p, STATUS_CONCENTRATING, UNTIL_REST);
+            if (!ended.empty())
+            {
+                std::string list;
+                for (std::size_t i = 0; i < ended.size(); ++i)
+                    list += (i ? ", " : "") + ended[i];
+                Log(p, Acore::StringFormat("|cffc0c0c0{} wears off - that was its last fight.|r", list));
+            }
+        }
+        // a caster whose buff no longer rests on anyone holds nothing
+        for (auto itr = sPreConcentration.begin(); itr != sPreConcentration.end();)
+        {
+            bool anyone = false;
+            for (auto const& [target, buffs] : sPreBuffs)
+                for (PreBuff const& b : buffs)
+                    if (b.caster == itr->first && b.spell == itr->second)
+                        anyone = true;
+            if (anyone)
+            {
+                ++itr;
+                continue;
+            }
+            if (Player* cp = ObjectAccessor::FindPlayer(itr->first); cp && !InCombat(cp))
+                cp->RemoveAurasDueToSpell(STATUS_CONCENTRATING);   // (this fight's over; one elsewhere keeps its own)
+            itr = sPreConcentration.erase(itr);
+        }
+    }
+
+    // a long rest: every lasting buff on them ends, and every one their concentration held up on others
+    void ForgetBuffs(Player* p)
+    {
+        if (auto itr = sPreBuffs.find(p->GetGUID()); itr != sPreBuffs.end())
+        {
+            for (PreBuff const& b : itr->second)
+                p->RemoveAurasDueToSpell(PreBuffStatus(b.spell));
             sPreBuffs.erase(itr);
+        }
+        if (auto note = sPreConcentration.find(p->GetGUID()); note != sPreConcentration.end())
+        {
+            DropBuffsOf(p->GetGUID(), note->second);
+            sPreConcentration.erase(note);
+        }
+        p->RemoveAurasDueToSpell(STATUS_CONCENTRATING);
     }
 
     static void ForgetPreConcentration(ObjectGuid caster) { sPreConcentration.erase(caster); }
@@ -2581,7 +3178,10 @@ namespace Dnd
         d.melee = pa.melee;
         ApplyDamage(d);
         if (pa.melee)
+        {
             VenomRider(attacker, target);
+            TrickOnHit(attacker, target);
+        }
     }
 
     // ------------------------------------------------------------------ resolution
@@ -2676,12 +3276,32 @@ namespace Dnd
         Player* p = caster->ToPlayer();
         if (p && id == SPELL_HEROISM)
         {
-            if (Combatant* hc = CombatantOf(target->GetGUID()))
-                hc->heroismBy = p->GetGUID();
-            else
-                AddPreBuff(p, target, id);       // (before a fight: it carries into one started within the minute)
-            Narrate(p, target, Acore::StringFormat("{} fills {} with courage: temporary hit points at the start of each of their turns{}.",
-                Who(p), Who(target), CombatantOf(target->GetGUID()) ? "" : " (for a minute, into the next fight)"));
+            // the target, and the nearest friend within 18 m for each slot level above 1st
+            std::vector<Player*> who;
+            if (Player* tp = target->ToPlayer())
+                who.push_back(tp);
+            std::vector<Player*> others;
+            p->GetMap()->DoForAllPlayers([&](Player* o)
+            {
+                if (o != target && o->IsAlive() && o->GetExactDist(p) <= 18.f)
+                    others.push_back(o);
+            });
+            std::sort(others.begin(), others.end(), [p](Player* x, Player* y) { return x->GetExactDist(p) < y->GetExactDist(p); });
+            for (Player* o : others)
+                if (int(who.size()) < CastLevel(p, id, 1))
+                    who.push_back(o);
+            for (Player* o : who)
+            {
+                if (Combatant* hc = CombatantOf(o->GetGUID()))
+                {
+                    hc->heroismBy = p->GetGUID();
+                    RecordBuff(p, o, id);
+                }
+                else
+                    AddPreBuff(p, o, id);        // (before a fight: it lasts BUFF_FIGHTS fights)
+                Narrate(p, o, Acore::StringFormat("{} fills {} with courage: temporary hit points at the start of each of their turns{}.",
+                    Who(p), Who(o), CombatantOf(o->GetGUID()) ? "" : BuffLasts()));
+            }
             return;
         }
         if (p && (id == SPELL_SHIELD_OF_FAITH || id == SPELL_LESSER_RESTORATION))
@@ -2689,14 +3309,17 @@ namespace Dnd
             if (Combatant* tc = CombatantOf(target->GetGUID()))
             {
                 if (id == SPELL_SHIELD_OF_FAITH)
+                {
                     tc->faithBy = p->GetGUID();
+                    RecordBuff(p, target, id);
+                }
                 else
                     tc->poisoned = 0;
             }
             else if (id == SPELL_SHIELD_OF_FAITH)
                 AddPreBuff(p, target, id);
             Narrate(p, target, id == SPELL_SHIELD_OF_FAITH ? Acore::StringFormat("{} wraps {} in a shimmering field: +2 Armour Class{}.",
-                Who(p), Who(target), CombatantOf(target->GetGUID()) ? "" : " (for a minute, into the next fight)") :
+                Who(p), Who(target), CombatantOf(target->GetGUID()) ? "" : BuffLasts()) :
                 Acore::StringFormat("{} cleanses {}: no longer Poisoned.", Who(p), Who(target)));
             if (Encounter* e = EncounterOf(target->GetGUID()))
                 PushOrder(*e);
@@ -2716,34 +3339,39 @@ namespace Dnd
             });
             std::sort(others.begin(), others.end(), [p](Player* x, Player* y) { return x->GetExactDist(p) < y->GetExactDist(p); });
             for (Player* o : others)
-                if (who.size() < 3)
+                if (who.size() < 3 + (id == SPELL_BLESS ? CastLevel(p, id, 1) - 1 : 0))   // Bless: one more a slot level above 1st
                     who.push_back(o);
+            int aid = 5 * (CastLevel(p, SPELL_AID, 2) - 1);       // Aid: +5 a slot level above 2nd
             for (Player* o : who)
             {
                 if (id == SPELL_BLESS)
                 {
                     Combatant* oc = CombatantOf(o->GetGUID());
                     if (oc)
+                    {
                         oc->blessedBy = p->GetGUID();
+                        RecordBuff(p, o, id);
+                    }
                     else
-                        AddPreBuff(p, o, id);    // (before a fight: it carries into one started within the minute)
+                        AddPreBuff(p, o, id);    // (before a fight: it lasts BUFF_FIGHTS fights)
                     Narrate(p, o, Acore::StringFormat("   {} is blessed: +1d4 on attacks and saves that would fall short{}.", Who(o),
-                        oc ? "" : " (for a minute, into the next fight)"));
+                        oc ? std::string() : BuffLasts()));
                 }
                 else
                 {
-                    ApplyHeal(p, o, 5 + HealBonus(p, 2), spell);
+                    ApplyHeal(p, o, aid + HealBonus(p, CastLevel(p, id, 2)), spell);
                     Sheet& os = GetSheet(o);
-                    os.tempHp = std::max(os.tempHp, 5);
+                    os.tempHp = std::max(os.tempHp, aid);
                     PushSheet(o);
-                    Narrate(p, o, Acore::StringFormat("   {} is bolstered: healed {} and 5 temporary hit points.", Who(o), 5 + HealBonus(p, 2)));
+                    Narrate(p, o, Acore::StringFormat("   {} is bolstered: healed {} and {} temporary hit points.", Who(o),
+                        aid + HealBonus(p, CastLevel(p, id, 2)), aid));
                 }
             }
             return;
         }
         if (p && (id == SPELL_HEALING_WORD || id == SPELL_CURE_WOUNDS))
         {
-            int lvl = CastLevel(p, 1);
+            int lvl = CastLevel(p, spell->Id, 1);
             int mod = CastingMod(p) + HealBonus(p, lvl);
             std::string detail;
             int amount = std::max(1, Dice{ lvl, id == SPELL_HEALING_WORD ? 4 : 8, mod }.Roll(false, detail));
@@ -2758,12 +3386,15 @@ namespace Dnd
         {
             Combatant* tc = CombatantOf(target->GetGUID());
             if (tc)
+            {
                 tc->sanctuaryBy = p->GetGUID();
+                RecordBuff(p, target, id);
+            }
             else
                 AddPreBuff(p, target, id);
             Narrate(p, target, Acore::StringFormat("{} wards {} with |cfffff0c0Sanctuary|r: a foe that would attack them must first make a "
                 "Wisdom save, or turn elsewhere. It ends if they attack or turn a spell on a foe.{}", Who(p), Who(target),
-                tc ? "" : " (For a minute, into the next fight.)"));
+                tc ? std::string() : BuffLasts() + "."));
             if (Encounter* e = EncounterOf(target->GetGUID()))
                 PushOrder(*e);
             return;
@@ -2773,6 +3404,7 @@ namespace Dnd
             if (Combatant* tc = CombatantOf(target->GetGUID()))
             {
                 tc->hastedBy = p->GetGUID();
+                RecordBuff(p, target, id);
                 if (target == p && IsTurnOf(p))
                 {
                     tc->moveMax *= 2.f;              // this turn too
@@ -2787,9 +3419,9 @@ namespace Dnd
             }
             else
             {
-                AddPreBuff(p, target, id);       // (before a fight: it carries into one started within the minute)
+                AddPreBuff(p, target, id);       // (before a fight: it lasts BUFF_FIGHTS fights)
                 Narrate(p, target, Acore::StringFormat("{} hastes {}: +2 Armour Class, double speed, advantage on DEX saves, and one more "
-                    "swing in the Attack action, for a minute, into the next fight.", Who(p), Who(target)));
+                    "swing in the Attack action{}.", Who(p), Who(target), BuffLasts()));
             }
             return;
         }
@@ -2836,6 +3468,7 @@ namespace Dnd
                     tc->stoneskinBy = p->GetGUID();
                 else
                     tc->deathWard = true;
+                RecordBuff(p, target, id);
                 Narrate(p, target, Acore::StringFormat(id == SPELL_GREATER_INVISIBILITY ? "{} turns {} |cffc0c0ffinvisible|r: their attacks "
                     "have advantage, attacks on them disadvantage." : id == SPELL_STONESKIN ? "{} hardens {}'s skin to stone: bludgeoning, "
                     "piercing and slashing damage halved." : "{} lays a |cfffff0c0Death Ward|r on {}: the first blow that would drop them "
@@ -2845,11 +3478,11 @@ namespace Dnd
             }
             else
             {
-                AddPreBuff(p, target, id);       // (before a fight: it carries into one started in time)
-                Narrate(p, target, Acore::StringFormat(id == SPELL_GREATER_INVISIBILITY ? "{} turns {} |cffc0c0ffinvisible|r for a minute, "
-                    "into the next fight." : id == SPELL_STONESKIN ? "{} hardens {}'s skin to stone for a minute, into the next fight: "
-                    "bludgeoning, piercing and slashing damage halved." : "{} lays a |cfffff0c0Death Ward|r on {} for the next 8 hours: the "
-                    "first blow in a fight that would drop them leaves them standing at 1 hit point.", Who(p), Who(target)));
+                AddPreBuff(p, target, id);       // (before a fight: it lasts BUFF_FIGHTS fights; Death Ward until a long rest)
+                Narrate(p, target, Acore::StringFormat(id == SPELL_GREATER_INVISIBILITY ? "{} turns {} |cffc0c0ffinvisible|r{}." :
+                    id == SPELL_STONESKIN ? "{} hardens {}'s skin to stone{}: bludgeoning, piercing and slashing damage halved." :
+                    "{} lays a |cfffff0c0Death Ward|r on {}{}: the first blow in a fight that would drop them leaves them standing at "
+                    "1 hit point.", Who(p), Who(target), id == SPELL_DEATH_WARD ? std::string(" until it's used or a long rest") : BuffLasts()));
             }
             return;
         }
@@ -3080,7 +3713,7 @@ namespace Dnd
                 break;
             case SPELL_GUIDING_BOLT:
             {
-                int lvl = CastLevel(p, 1);
+                int lvl = CastLevel(p, spell->Id, 1);
                 if (AttackRoll(p, target, "Guiding Bolt", atk, Dice{ lvl + 3, 6, 0 }, DMG_RADIANT, spell, false, false) && target->IsAlive())
                     if (Combatant* gc = CombatantOf(target->GetGUID()))
                     {
@@ -3090,7 +3723,7 @@ namespace Dnd
                 break;
             }
             case SPELL_INFLICT_WOUNDS:
-                AttackRoll(p, target, "Inflict Wounds", atk, Dice{ CastLevel(p, 1) + 2, 10, 0 }, DMG_NECROTIC, spell, true, false);
+                AttackRoll(p, target, "Inflict Wounds", atk, Dice{ CastLevel(p, spell->Id, 1) + 2, 10, 0 }, DMG_NECROTIC, spell, true, false);
                 break;
             case SPELL_POISON_SPRAY:
                 SaveForDamage(p, target, spell, CON, Dice{ cd, 12, 0 }, DMG_POISON, false, "Poison Spray");
@@ -3112,7 +3745,7 @@ namespace Dnd
             }
             case SPELL_RAY_OF_SICKNESS:
             {
-                int lvl = CastLevel(p, 1);
+                int lvl = CastLevel(p, spell->Id, 1);
                 if (AttackRoll(p, target, "Ray of Sickness", atk, Dice{ lvl + 1, 8, 0 }, DMG_POISON, spell, false, false) &&
                     target->IsAlive() && !SavingThrow(p, target, CON, SpellSaveDC(p), true, "Ray of Sickness", true))
                     if (Combatant* rc = CombatantOf(target->GetGUID()))
@@ -3138,7 +3771,7 @@ namespace Dnd
                     ApplyDamage(d);
                     break;
                 }
-                int lvl = CastLevel(p, 1);
+                int lvl = CastLevel(p, spell->Id, 1);
                 if (AttackRoll(p, target, "Witch Bolt", atk, Dice{ lvl, 12, 0 }, DMG_LIGHTNING, spell, false, false) && me)
                     me->witchTarget = target->GetGUID();
                 break;
@@ -3198,8 +3831,9 @@ namespace Dnd
                 break;
             case SPELL_MAGIC_MISSILE:
             {
-                Narrate(p, target, Acore::StringFormat("{} Magic Missile -> {}: 3 darts, auto-hit", Who(p), Who(target)));
-                for (int i = 0; i < 3 && target->IsAlive(); ++i)
+                int darts = 2 + CastLevel(p, spell->Id, 1);
+                Narrate(p, target, Acore::StringFormat("{} Magic Missile -> {}: {} darts, auto-hit", Who(p), Who(target), darts));
+                for (int i = 0; i < darts && target->IsAlive(); ++i)
                 {
                     std::string detail;
                     int dmg = Dice{ 1, 4, 1 + (i == 0 ? EvocationBonus(p) : 0) }.Roll(false, detail);
@@ -3215,16 +3849,20 @@ namespace Dnd
                 break;
             }
             case SPELL_BURNING_HANDS:
-                SaveForDamage(p, target, spell, DEX, Dice{ 3, 6, EvocationBonus(p) }, DMG_FIRE, true, "Burning Hands");
+                SaveForDamage(p, target, spell, DEX, Dice{ 2 + CastLevel(p, spell->Id, 1), 6, EvocationBonus(p) }, DMG_FIRE, true,
+                    "Burning Hands");
                 break;
             case SPELL_CHROMATIC_FIRE:
-                AttackRoll(p, target, "Chromatic Orb (Fire)", atk, Dice{ 3, 8, EvocationBonus(p) }, DMG_FIRE, spell, false, false);
+                AttackRoll(p, target, "Chromatic Orb (Fire)", atk, Dice{ 2 + CastLevel(p, spell->Id, 1), 8, EvocationBonus(p) }, DMG_FIRE,
+                    spell, false, false);
                 break;
             case SPELL_CHROMATIC_COLD:
-                AttackRoll(p, target, "Chromatic Orb (Cold)", atk, Dice{ 3, 8, EvocationBonus(p) }, DMG_COLD, spell, false, false);
+                AttackRoll(p, target, "Chromatic Orb (Cold)", atk, Dice{ 2 + CastLevel(p, spell->Id, 1), 8, EvocationBonus(p) }, DMG_COLD,
+                    spell, false, false);
                 break;
             case SPELL_CHROMATIC_LIGHT:
-                AttackRoll(p, target, "Chromatic Orb (Lightning)", atk, Dice{ 3, 8, EvocationBonus(p) }, DMG_LIGHTNING, spell, false, false);
+                AttackRoll(p, target, "Chromatic Orb (Lightning)", atk, Dice{ 2 + CastLevel(p, spell->Id, 1), 8, EvocationBonus(p) }, DMG_LIGHTNING,
+                    spell, false, false);
                 break;
             case SPELL_ICE_KNIFE:
             {
@@ -3244,7 +3882,7 @@ namespace Dnd
                     caught.push_back(target);
                 Narrate(p, target, "   The ice shard explodes!");
                 for (Unit* u : caught)
-                    SaveForDamage(p, u, spell, DEX, Dice{ 2, 6, 0 }, DMG_COLD, false, "Ice Knife");
+                    SaveForDamage(p, u, spell, DEX, Dice{ 1 + CastLevel(p, spell->Id, 1), 6, 0 }, DMG_COLD, false, "Ice Knife");
                 break;
             }
             case SPELL_GREASE:
@@ -3255,18 +3893,20 @@ namespace Dnd
             }
             case SPELL_SCORCHING_RAY:
             {
-                // three rays, each its own attack (BG3 lets you split them; here they all go at the target)
-                Narrate(p, target, Acore::StringFormat("{} Scorching Ray -> {}: three rays", Who(p), Who(target)));
-                for (int i = 0; i < 3 && target->IsAlive(); ++i)
+                // three rays (one more a slot level above 2nd), each its own attack (BG3 lets you split them; here they all
+                // go at the target)
+                int rays = 1 + CastLevel(p, spell->Id, 2);
+                Narrate(p, target, Acore::StringFormat("{} Scorching Ray -> {}: {} rays", Who(p), Who(target), rays));
+                for (int i = 0; i < rays && target->IsAlive(); ++i)
                     AttackRoll(p, target, Acore::StringFormat("Scorching Ray ({})", i + 1), atk,
                         Dice{ 2, 6, i == 0 ? EvocationBonus(p) : 0 }, DMG_FIRE, spell, false, false);
                 break;
             }
             case SPELL_SHATTER:          // everything in the 3 m blast (the spell's area finds them)
-                SaveForDamage(p, target, spell, CON, Dice{ 3, 8, EvocationBonus(p) }, DMG_THUNDER, true, "Shatter");
+                SaveForDamage(p, target, spell, CON, Dice{ 1 + CastLevel(p, spell->Id, 2), 8, EvocationBonus(p) }, DMG_THUNDER, true, "Shatter");
                 break;
             case SPELL_FIREBALL:         // everything in the 6 m blast
-                SaveForDamage(p, target, spell, DEX, Dice{ 8, 6, EvocationBonus(p) }, DMG_FIRE, true, "Fireball");
+                SaveForDamage(p, target, spell, DEX, Dice{ 5 + CastLevel(p, spell->Id, 3), 6, EvocationBonus(p) }, DMG_FIRE, true, "Fireball");
                 break;
             case SPELL_HOLD_PERSON:
             {
@@ -3310,7 +3950,8 @@ namespace Dnd
                     caught.push_back(target);
                 Narrate(p, target, Acore::StringFormat("{} Lightning Bolt: a 30 m line - {} caught.", Who(p), caught.size()));
                 for (Unit* u : caught)
-                    SaveForDamage(p, u, spell, DEX, Dice{ 8, 6, EvocationBonus(p) }, DMG_LIGHTNING, true, "Lightning Bolt");
+                    SaveForDamage(p, u, spell, DEX, Dice{ 5 + CastLevel(p, spell->Id, 3), 6, EvocationBonus(p) }, DMG_LIGHTNING, true,
+                        "Lightning Bolt");
                 break;
             }
             case SPELL_FRENZIED_STRIKE:
@@ -3318,16 +3959,12 @@ namespace Dnd
                 break;
             case SPELL_ELDRITCH_BLAST:
             {
-                // a beam per cantrip die (two at 5), each its own attack; Agonizing Blast adds CHA, Repelling Blast pushes 3 m
+                // a beam per cantrip die (two at 5), each its own attack; Agonizing Blast adds CHA, Searing Blast 2 more
                 int beams = cd;
-                int agonizing = HasInvocation(p, "Agonizing Blast") ? AbilityMod(p, CHA) : 0;
+                int bonus = (HasInvocation(p, "Agonizing Blast") ? AbilityMod(p, CHA) : 0) + (HasInvocation(p, "Searing Blast") ? 2 : 0);
                 for (int i = 0; i < beams && target->IsAlive(); ++i)
-                    if (AttackRoll(p, target, beams > 1 ? Acore::StringFormat("Eldritch Blast ({})", i + 1) : "Eldritch Blast", atk,
-                        Dice{ 1, 10, agonizing }, DMG_FORCE, spell, false, false) && target->IsAlive() && HasInvocation(p, "Repelling Blast"))
-                    {
-                        PushAway(p, target, 3.f);
-                        Narrate(p, target, Acore::StringFormat("   {} is hurled back 3 m.", Who(target)));
-                    }
+                    AttackRoll(p, target, beams > 1 ? Acore::StringFormat("Eldritch Blast ({})", i + 1) : "Eldritch Blast", atk,
+                        Dice{ 1, 10, bonus }, DMG_FORCE, spell, false, false);
                 break;
             }
             case SPELL_HEX:
@@ -3351,7 +3988,7 @@ namespace Dnd
             }
             case SPELL_DISSONANT_WHISPERS:
             {
-                int lvl = CastLevel(p, 1);
+                int lvl = CastLevel(p, spell->Id, 1);
                 if (!SaveForDamage(p, target, spell, WIS, Dice{ lvl + 2, 6, 0 }, DMG_PSYCHIC, true, "Dissonant Whispers") && target->IsAlive())
                     if (Combatant* c = CombatantOf(target->GetGUID()))
                     {
@@ -3377,7 +4014,7 @@ namespace Dnd
             case SPELL_VAMPIRIC_TOUCH:
             {
                 int dealt = 0;
-                int lvl = CastLevel(p, 3);
+                int lvl = CastLevel(p, spell->Id, 3);
                 if (AttackRoll(p, target, "Vampiric Touch", atk, Dice{ lvl, 6, 0 }, DMG_NECROTIC, spell, true, false, &dealt) && dealt > 1)
                 {
                     ApplyHeal(p, p, dealt / 2, spell);
@@ -3502,7 +4139,7 @@ namespace Dnd
                 break;
             case SPELL_BANE:
             {
-                int lvl = CastLevel(p, 1);
+                int lvl = CastLevel(p, spell->Id, 1);
                 std::vector<Unit*> who{ target };
                 std::vector<Unit*> others = FoesAt(p, target->GetPosition(), 9.f);
                 std::sort(others.begin(), others.end(), [target](Unit* x, Unit* y) { return x->GetExactDist(target) < y->GetExactDist(target); });
@@ -3522,7 +4159,7 @@ namespace Dnd
                 break;
             }
             case SPELL_CATAPULT:
-                SaveForDamage(p, target, spell, DEX, Dice{ CastLevel(p, 1) + 2, 8, 0 }, DMG_BLUDGEONING, false, "Catapult");
+                SaveForDamage(p, target, spell, DEX, Dice{ CastLevel(p, spell->Id, 1) + 2, 8, 0 }, DMG_BLUDGEONING, false, "Catapult");
                 break;
             case SPELL_CHAOS_BOLT:
             {
@@ -3530,7 +4167,7 @@ namespace Dnd
                 // 9 m (each creature once)
                 static DmgType const kinds[8] = { DMG_ACID, DMG_COLD, DMG_FIRE, DMG_FORCE, DMG_LIGHTNING, DMG_POISON, DMG_PSYCHIC,
                     DMG_THUNDER };
-                int lvl = CastLevel(p, 1);
+                int lvl = CastLevel(p, spell->Id, 1);
                 std::vector<ObjectGuid> struck;
                 Unit* at = target;
                 for (int leap = 0; leap < 6 && at && at->IsAlive(); ++leap)
@@ -3560,12 +4197,12 @@ namespace Dnd
                         "Bonus Action and no slot.", Who(p)));
                 if (me)
                     me->spiritWeapon = true;
-                AttackRoll(p, target, "Spiritual Weapon", atk, Dice{ 1, 8, CastingMod(p) }, DMG_FORCE, spell, true, false);
+                AttackRoll(p, target, "Spiritual Weapon", atk, Dice{ 1 + (CastLevel(p, spell->Id, 2) - 2) / 2, 8, CastingMod(p) }, DMG_FORCE, spell, true, false);
                 break;
             }
             case SPELL_ACID_ARROW:
             {
-                int lvl = CastLevel(p, 2);
+                int lvl = CastLevel(p, spell->Id, 2);
                 Dice now{ 4 + (lvl - 2), 4, 0 };
                 if (AttackRoll(p, target, "Acid Arrow", atk, now, DMG_ACID, spell, false, false))
                 {
@@ -3605,10 +4242,10 @@ namespace Dnd
                     }
                 break;
             case SPELL_MIND_SPIKE:
-                SaveForDamage(p, target, spell, WIS, Dice{ CastLevel(p, 2) + 1, 8, 0 }, DMG_PSYCHIC, true, "Mind Spike");
+                SaveForDamage(p, target, spell, WIS, Dice{ CastLevel(p, spell->Id, 2) + 1, 8, 0 }, DMG_PSYCHIC, true, "Mind Spike");
                 break;
             case SPELL_SNOWBALL_SWARM:   // everything in the 3 m burst (the spell's area finds them)
-                SaveForDamage(p, target, spell, DEX, Dice{ CastLevel(p, 2) + 1, 6, 0 }, DMG_COLD, true, "Snowball Swarm");
+                SaveForDamage(p, target, spell, DEX, Dice{ CastLevel(p, spell->Id, 2) + 1, 6, 0 }, DMG_COLD, true, "Snowball Swarm");
                 break;
             case SPELL_TIDAL_WAVE:       // everything the wave reaches
                 if (!SaveForDamage(p, target, spell, DEX, Dice{ 4, 8, 0 }, DMG_BLUDGEONING, true, "Tidal Wave") && target->IsAlive())
@@ -3626,14 +4263,14 @@ namespace Dnd
                     }
                 break;
             case SPELL_ICE_STORM:        // everything in the 6 m storm
-                SaveTwoDamages(p, target, spell, DEX, Dice{ 2 + (CastLevel(p, 4) - 4), 8, 0 }, DMG_BLUDGEONING, Dice{ 4, 6, 0 }, DMG_COLD,
+                SaveTwoDamages(p, target, spell, DEX, Dice{ 2 + (CastLevel(p, spell->Id, 4) - 4), 8, 0 }, DMG_BLUDGEONING, Dice{ 4, 6, 0 }, DMG_COLD,
                     "Ice Storm");
                 break;
             case SPELL_BLIGHT:
-                SaveForDamage(p, target, spell, CON, Dice{ 8 + (CastLevel(p, 4) - 4), 8, 0 }, DMG_NECROTIC, true, "Blight");
+                SaveForDamage(p, target, spell, CON, Dice{ 8 + (CastLevel(p, spell->Id, 4) - 4), 8, 0 }, DMG_NECROTIC, true, "Blight");
                 break;
             case SPELL_VITRIOLIC_SPHERE: // everything in the 6 m burst
-                if (!SaveForDamage(p, target, spell, DEX, Dice{ 10 + 2 * (CastLevel(p, 4) - 4), 4, 0 }, DMG_ACID, true, "Vitriolic Sphere") &&
+                if (!SaveForDamage(p, target, spell, DEX, Dice{ 10 + 2 * (CastLevel(p, spell->Id, 4) - 4), 4, 0 }, DMG_ACID, true, "Vitriolic Sphere") &&
                     target->IsAlive())
                     if (Combatant* vc = CombatantOf(target->GetGUID()))
                     {
@@ -3693,11 +4330,31 @@ namespace Dnd
         // an attack from hiding: now that it has landed, a survivor starts the fight, a kill may go unseen
         if (IsSneaking(p) && SneakStruck(p) && !InCombat(p))
             ResolveAmbush(p, target);
+        // cast with a higher slot, Hold Person, Command and Blindness reach one more foe a level, within 9 m of the target
+        static bool spreading = false;
+        if (!spreading && (id == SPELL_HOLD_PERSON || id == SPELL_COMMAND || id == SPELL_BLINDNESS))
+        {
+            int more = CastLevel(p, id, id == SPELL_COMMAND ? 1 : 2) - (id == SPELL_COMMAND ? 1 : 2);
+            std::vector<Unit*> others = FoesAt(p, target->GetPosition(), 9.f);
+            std::sort(others.begin(), others.end(), [target](Unit* x, Unit* y) { return x->GetExactDist(target) < y->GetExactDist(target); });
+            spreading = true;
+            for (Unit* o : others)
+            {
+                if (more <= 0)
+                    break;
+                Creature* oc = o->ToCreature();
+                if (o == target || !o->IsAlive() || (id == SPELL_HOLD_PERSON && oc && oc->GetCreatureType() != CREATURE_TYPE_HUMANOID))
+                    continue;
+                ResolveHit(p, o, spell);
+                --more;
+            }
+            spreading = false;
+        }
         // Twinned Spell: a single-target spell strikes a second foe too
         static bool twinning = false;
         bool single = id == SPELL_FIRE_BOLT || id == SPELL_RAY_OF_FROST || id == SPELL_SHOCKING_GRASP || id == SPELL_MAGIC_MISSILE ||
             id == SPELL_CHROMATIC_FIRE || id == SPELL_CHROMATIC_COLD || id == SPELL_CHROMATIC_LIGHT || id == SPELL_HOLD_PERSON;
-        if (single && !twinning && CastHas(p, id, "twin"))
+        if (single && !twinning && !spreading && CastHas(p, id, "twin"))
             if (Encounter* e = EncounterOf(p->GetGUID()))
             {
                 Unit* other = nullptr;
@@ -3743,7 +4400,7 @@ namespace Dnd
                 DamageCtx d;
                 d.attacker = owner;
                 d.victim = u;
-                d.amount = Dice{ 4, 4, 0 }.Roll(false, detail);
+                d.amount = Dice{ 4 + 2 * (CastLevel(owner, spellId, 2) - 2), 4, 0 }.Roll(false, detail);
                 d.type = DMG_SLASHING;
                 Narrate(owner, u, Acore::StringFormat("   {} starts its turn among the daggers: {} = {} Slashing", Who(u), detail, d.amount));
                 ApplyDamage(d);
@@ -3774,7 +4431,7 @@ namespace Dnd
                 return false;
             case SPELL_SPIRIT_GUARDIANS:
                 Narrate(owner, u, Acore::StringFormat("   {} starts its turn among {}'s spirit guardians.", Who(u), Who(owner)));
-                SaveForDamage(owner, u, info, WIS, Dice{ 3, 8, 0 }, DMG_RADIANT, true, "Spirit Guardians");
+                SaveForDamage(owner, u, info, WIS, Dice{ CastLevel(owner, spellId, 3), 8, 0 }, DMG_RADIANT, true, "Spirit Guardians");
                 if (Combatant* uc = CombatantOf(u->GetGUID()))
                     uc->moveMax *= 0.5f;
                 return false;
@@ -3793,7 +4450,7 @@ namespace Dnd
                 return false;
             case SPELL_FLAMING_SPHERE:
                 Narrate(owner, u, Acore::StringFormat("   {} starts its turn beside the flaming sphere.", Who(u)));
-                SaveForDamage(owner, u, info, DEX, Dice{ 2, 6, 0 }, DMG_FIRE, true, "Flaming Sphere");
+                SaveForDamage(owner, u, info, DEX, Dice{ CastLevel(owner, spellId, 2), 6, 0 }, DMG_FIRE, true, "Flaming Sphere");
                 return false;
             default:
                 (void)info;
@@ -3805,7 +4462,7 @@ namespace Dnd
     {
         SpellInfo const* info = sSpellMgr->GetSpellInfo(SPELL_MOONBEAM);
         Narrate(owner, u, Acore::StringFormat("   {} starts its turn in the moonbeam.", Who(u)));
-        SaveForDamage(owner, u, info, CON, Dice{ 2, 10, 0 }, DMG_RADIANT, true, "Moonbeam");
+        SaveForDamage(owner, u, info, CON, Dice{ CastLevel(owner, SPELL_MOONBEAM, 2), 10, 0 }, DMG_RADIANT, true, "Moonbeam");
     }
 
     void ResolveDest(Unit* caster, Position const& dest, SpellInfo const* spell)
@@ -3846,15 +4503,23 @@ namespace Dnd
             }
             case SPELL_MOONBEAM:
             {
+                // cast again while it's held: the beam moves there (no slot - SlotToSpend), and burns what it lands on
+                bool moved = false;
                 if (Encounter* e = EncounterOf(p->GetGUID()))
                 {
+                    std::size_t before = e->areas.size();
+                    e->areas.erase(std::remove_if(e->areas.begin(), e->areas.end(), [p](Area const& a)
+                        { return a.spellId == SPELL_MOONBEAM && a.owner == p->GetGUID(); }), e->areas.end());
+                    moved = e->areas.size() != before;
                     Area a{ SPELL_MOONBEAM, dest, 1.5f, uint32(GameTime::GetGameTimeMS().count()) + 60000u, p->GetGUID() };
                     e->areas.push_back(a);
+                    SyncVisuals(*e);
                 }
-                int lvl = CastLevel(p, 2);
+                int lvl = CastLevel(p, spell->Id, 2);
                 std::vector<Unit*> caught = CreaturesNear(p, dest, 1.5f);
-                Narrate(p, nullptr, Acore::StringFormat("{} Moonbeam: a column of pale light - {} caught; it burns whoever starts a turn in it.",
-                    Who(p), caught.size()));
+                Narrate(p, nullptr, moved ? Acore::StringFormat("{} moves the Moonbeam - {} caught in the light.", Who(p), caught.size())
+                    : Acore::StringFormat("{} Moonbeam: a column of pale light - {} caught; it burns whoever starts a turn in it. (Cast "
+                    "it again while you hold it to move it - no slot.)", Who(p), caught.size()));
                 for (Unit* u : caught)
                     SaveForDamage(p, u, spell, CON, Dice{ lvl, 10, 0 }, DMG_RADIANT, true, "Moonbeam");
                 break;
@@ -3862,7 +4527,7 @@ namespace Dnd
             case SPELL_SLEEP:
             {
                 // 5d8 hit points' worth (+2d8 a slot level above 1st), the weakest first: they fall asleep until hurt
-                int lvl = CastLevel(p, 1);
+                int lvl = CastLevel(p, spell->Id, 1);
                 std::string detail;
                 int pool = Dice{ 3 + 2 * lvl, 8, 0 }.Roll(false, detail);
                 std::vector<Unit*> caught = CreaturesNear(p, dest, 6.f);
@@ -3911,7 +4576,7 @@ namespace Dnd
                 Narrate(p, nullptr, Acore::StringFormat("{} {}: {} - whoever starts a turn in it suffers.", Who(p), SpellName(id), what));
                 if (id == SPELL_CLOUD_OF_DAGGERS)
                 {
-                    int lvl = CastLevel(p, 2);
+                    int lvl = CastLevel(p, spell->Id, 2);
                     for (Unit* u : CreaturesNear(p, dest, r))
                     {
                         std::string detail;
@@ -3928,7 +4593,7 @@ namespace Dnd
             }
             case SPELL_CALL_LIGHTNING:
             {
-                int lvl = CastLevel(p, 3);
+                int lvl = CastLevel(p, spell->Id, 3);
                 std::vector<Unit*> caught = CreaturesNear(p, dest, 1.5f);
                 Narrate(p, nullptr, Acore::StringFormat("{} Call Lightning: a bolt from the storm cloud - {} caught. (Again next turn, no "
                     "slot, while you concentrate.)", Who(p), caught.size()));
@@ -3955,8 +4620,13 @@ namespace Dnd
                 go = std::min(go, clearWay);
                 float x = sx + std::cos(ang) * go;
                 float y = sy + std::sin(ang) * go;
-                float z = (!blocked && dist <= max) ? dest.GetPositionZ() : sz;
+                bool onSpot = !blocked && dist <= max;          // landing where they clicked
+                float z = onSpot ? dest.GetPositionZ() : sz;
                 p->UpdateGroundPositionZ(x, y, z);
+                // the ground search can find a floor under the one clicked (a cave, the map's inner layers): a leap
+                // onto a clicked spot lands on its surface, never through the world below it
+                if (onSpot && z < dest.GetPositionZ() - 1.5f)
+                    z = dest.GetPositionZ();
                 float rise = 0.f, lastGround = sz;
                 int steps = std::max(1, int(go / 0.75f));
                 for (int i = 1; i < steps; ++i)
@@ -4040,7 +4710,7 @@ namespace Dnd
                     sphere ? "Flaming Sphere" : "Create Bonfire", sphere ? "a roaring ball of fire" : "a bonfire springs up", caught.size(),
                     sphere ? "beside" : "in"));
                 for (Unit* u : caught)
-                    SaveForDamage(p, u, spell, DEX, sphere ? Dice{ CastLevel(p, 2), 6, 0 } : Dice{ CantripDice(p), 8, 0 }, DMG_FIRE, sphere,
+                    SaveForDamage(p, u, spell, DEX, sphere ? Dice{ CastLevel(p, spell->Id, 2), 6, 0 } : Dice{ CantripDice(p), 8, 0 }, DMG_FIRE, sphere,
                         sphere ? "Flaming Sphere" : "Create Bonfire");
                 break;
             }
@@ -4093,7 +4763,7 @@ namespace Dnd
                 Narrate(p, nullptr, Acore::StringFormat("{} vanishes in a crack of thunder and reappears {:.1f} m away - {} caught in the boom.",
                     Who(p), dist, caught.size()));
                 for (Unit* u : caught)
-                    SaveForDamage(p, u, spell, CON, Dice{ CastLevel(p, 3), 10, 0 }, DMG_THUNDER, true, "Thunder Step");
+                    SaveForDamage(p, u, spell, CON, Dice{ CastLevel(p, spell->Id, 3), 10, 0 }, DMG_THUNDER, true, "Thunder Step");
                 break;
             }
             case SPELL_GREASE:
@@ -4123,7 +4793,7 @@ namespace Dnd
             {
                 // everything within 4.5 m: CON save, 2d8 thunder (+1d8 a slot level above 1st), half on a save; a failure is
                 // thrown 3 m back
-                int lvl = CastLevel(p, 1);
+                int lvl = CastLevel(p, spell->Id, 1);
                 std::vector<Unit*> caught;
                 if (Encounter* e = EncounterOf(p->GetGUID()))
                     for (Combatant const& o : e->order)
@@ -4155,13 +4825,13 @@ namespace Dnd
                     e->areas.push_back(Area{ SPELL_SPIRIT_GUARDIANS, p->GetPosition(), 4.5f,
                         uint32(GameTime::GetGameTimeMS().count()) + 60000u, p->GetGUID() });
                 Narrate(p, nullptr, Acore::StringFormat("{} calls Spirit Guardians: within 4.5 m of them, a creature starting its turn saves "
-                    "(WIS) against 3d8 Radiant, and moves at half speed.", Who(p)));
+                    "(WIS) against {}d8 Radiant, and moves at half speed.", Who(p), CastLevel(p, spell->Id, 3)));
                 break;
             case SPELL_MASS_HEALING_WORD:
             case SPELL_PRAYER_OF_HEALING:
             {
                 bool mass = spell->Id == SPELL_MASS_HEALING_WORD;
-                int lvl = mass ? CastLevel(p, 3) : CastLevel(p, 2);
+                int lvl = mass ? CastLevel(p, spell->Id, 3) : CastLevel(p, spell->Id, 2);
                 int mod = CastingMod(p) + HealBonus(p, lvl);
                 std::vector<Player*> who;
                 p->GetMap()->DoForAllPlayers([&](Player* o)
@@ -4300,7 +4970,7 @@ namespace Dnd
             case SPELL_FALSE_LIFE:
             {
                 std::string detail;
-                int t = Dice{ 1, 4, 4 }.Roll(false, detail);
+                int t = Dice{ 1, 4, 4 + 5 * (CastLevel(p, spell->Id, 1) - 1) }.Roll(false, detail);
                 Sheet& s = GetSheet(p);
                 s.tempHp = std::max(s.tempHp, t);
                 Narrate(p, nullptr, Acore::StringFormat("{} casts False Life: {} = {} temporary HP.", Who(p), detail, t));
@@ -4310,7 +4980,7 @@ namespace Dnd
             }
             case SPELL_MAGE_ARMOR:
                 Narrate(p, nullptr, Acore::StringFormat("{} casts Mage Armor: base AC 13 + DEX until long rest.", Who(p)));
-                RaiseArcaneWard(p, 1);
+                RaiseArcaneWard(p, CastLevel(p, spell->Id, 1));
                 break;
             case SPELL_ENHANCED_LEAP:
                 Narrate(p, nullptr, Acore::StringFormat("{} casts Enhanced Leap: jump distance tripled.", Who(p)));
@@ -4421,7 +5091,7 @@ namespace Dnd
             case SPELL_ARMOR_OF_AGATHYS:
             {
                 Sheet& s = GetSheet(p);
-                int amount = 5 * CastLevel(p, 1);
+                int amount = 5 * CastLevel(p, spell->Id, 1);
                 s.tempHp = std::max(s.tempHp, amount);
                 s.agathys = amount;
                 p->AddAura(SPELL_AGATHYS_AURA, p);
@@ -4440,7 +5110,7 @@ namespace Dnd
                 break;
             case SPELL_ARMS_OF_HADAR:
             {
-                int lvl = CastLevel(p, 1);
+                int lvl = CastLevel(p, spell->Id, 1);
                 std::vector<Unit*> caught = FoesNear(p, 3.f);
                 Narrate(p, nullptr, Acore::StringFormat("{} calls the Arms of Hadar: tendrils lash out 3 m - {} caught.", Who(p), caught.size()));
                 sCurSpell = spell->Id;
@@ -4541,7 +5211,7 @@ namespace Dnd
                 break;
             case SPELL_EARTH_TREMOR:
             {
-                int lvl = CastLevel(p, 1);
+                int lvl = CastLevel(p, spell->Id, 1);
                 std::vector<Unit*> caught = FoesNear(p, 3.f);
                 Narrate(p, nullptr, Acore::StringFormat("{} Earth Tremor: the ground heaves - {} caught.", Who(p), caught.size()));
                 for (Unit* u : caught)
@@ -4552,7 +5222,7 @@ namespace Dnd
             case SPELL_COLOR_SPRAY:
             {
                 // 6d10 (+2d10 a slot level above 1st) hit points' worth in a 4.5 m cone, weakest first: blinded to your next turn
-                int lvl = CastLevel(p, 1);
+                int lvl = CastLevel(p, spell->Id, 1);
                 std::string detail;
                 int pool = Dice{ 6 + 2 * (lvl - 1), 10, 0 }.Roll(false, detail);
                 std::vector<Unit*> caught;
@@ -4968,10 +5638,8 @@ namespace Dnd
             {
                 ItemTemplate const* t = sObjectMgr->GetItemTemplate(item);
                 std::string name = t ? t->Name1 : "something";
-                if (p->AddItem(item, count))
-                    Narrate(p, nullptr, Acore::StringFormat("|cffffd100{} carried {} - {} takes it.|r", c.name, name, p->GetName()));
-                else
-                    Log(p, Acore::StringFormat("|cffff8040Your bags are full: {}'s {} stays behind.|r", c.name, name));
+                Narrate(p, nullptr, Acore::StringFormat("|cffffd100{} carried {} - {} takes it.|r", c.name, name, p->GetName()));
+                GiveOrMail(p, item, count);
             }
         }
     }
@@ -5781,6 +6449,7 @@ namespace Dnd
         s.patronUsed = s.patron6Used = s.agathys = 0;
         s.inspirationUsed = s.wildShapeUsed = s.naturalRecoveryUsed = s.channelUsed = s.wrathUsed = 0;
         EndWildShape(p, "");
+        ForgetBuffs(p);                      // Bless, Haste... cast to last some fights end
         p->RemoveAurasDueToSpell(SPELL_AGATHYS_AURA);
         p->RemoveAurasDueToSpell(SPELL_MAGE_ARMOR);
         p->RemoveAurasDueToSpell(SPELL_FALSE_LIFE);
@@ -5926,7 +6595,7 @@ namespace Dnd
             if (ActionButton const* ab = p->GetActionButton(b))
                 if (ab->GetType() == ACTION_BUTTON_SPELL && ab->GetAction() == spellId)
                     return;
-        for (uint8 first : { 60, 72 })
+        for (uint8 first : { 60, 48 })           // bottom left, then bottom right (72+ is a stance bar: not drawn)
             for (uint8 b = first; b < first + 12; ++b)
                 if (!p->GetActionButton(b))
                 {
@@ -6151,8 +6820,82 @@ namespace Dnd
         return !a || a->slotLevel < 1 || SlotsMax(p, a->slotLevel) > 0;
     }
 
+    // ---------------------------------------------------------------- mounts
+    // Everyone rides their people's beast (WoW's own mount spells, +60%): between fights only. A fight taking you in puts
+    // you on your feet (MakeCombatant), and nobody mounts in one, down, in beast form or mid-conversation (CanMount, from
+    // the spell hook in dnd_loader.cpp). Casting while mounted dismounts first (the client's own doing).
+    uint32 MountSpellOf(Player* p)
+    {
+        switch (p->getRace())
+        {
+            case RACE_HUMAN:         return 458;     // Brown Horse
+            case RACE_DWARF:         return 6899;    // Brown Ram
+            case RACE_NIGHTELF:      return 10793;   // Striped Nightsaber
+            case RACE_GNOME:         return 10873;   // Red Mechanostrider
+            case RACE_DRAENEI:       return 34406;   // Brown Elekk
+            case RACE_ORC:           return 6654;    // Brown Wolf
+            case RACE_UNDEAD_PLAYER: return 17462;   // Red Skeletal Horse
+            case RACE_TAUREN:        return 18990;   // Brown Kodo
+            case RACE_TROLL:         return 8395;    // Emerald Raptor
+            case RACE_BLOODELF:      return 35022;   // Black Hawkstrider
+            default:                 return 458;
+        }
+    }
+
+    void DismountPlayer(Player* p)
+    {
+        if (!p->IsMounted() && !p->HasAuraType(SPELL_AURA_MOUNTED))
+            return;
+        p->RemoveAurasByType(SPELL_AURA_MOUNTED);
+        if (p->IsMounted())
+            p->Dismount();
+    }
+
+    bool CanMount(Player* p, std::string& why)
+    {
+        if (InCombat(p))
+            why = "You can't mount up in a fight.";
+        else if (IsDowned(p))
+            why = "You're down.";
+        else if (WildShapeOf(p))
+            why = "Not in beast form. Revert first.";
+        else if (InDialogue(p))
+            why = "Finish the conversation first.";
+        return why.empty();
+    }
+
+    // what older versions put on the first stance's bar, which a class without stances never sees: back where it shows
+    static void RescueHiddenButtons(Player* p)
+    {
+        switch (p->getClass())
+        {
+            case CLASS_WARRIOR:
+            case CLASS_ROGUE:
+            case CLASS_DRUID:
+            case CLASS_PRIEST:
+                return;                          // (their stance bars are real ones)
+            default:
+                break;
+        }
+        for (uint8 b = 72; b < 84; ++b)
+            if (ActionButton const* ab = p->GetActionButton(b))
+            {
+                uint32 spell = ab->GetType() == ACTION_BUTTON_SPELL ? ab->GetAction() : 0;
+                p->removeActionButton(b);
+                if (spell && p->HasSpell(spell))
+                    PutOnBar(p, spell);
+                p->SendActionButtons(1);
+            }
+    }
+
     void EnsureKit(Player* p)
     {
+        RescueHiddenButtons(p);
+        if (uint32 mount = MountSpellOf(p); !p->HasSpell(mount))
+        {
+            p->learnSpell(mount);
+            PutOnBar(p, mount);
+        }
         std::vector<uint32> remove;
         for (auto const& [id, spell] : p->GetSpellMap())
             if (spell->State != PLAYERSPELL_REMOVED && !AllowedSpell(id))
@@ -6582,7 +7325,7 @@ class spell_dnd_generic : public SpellScript
             why = "Off-hand attack: hold a one-handed weapon in each hand.";
         else if (id == SPELL_OFFHAND_ATTACK && !(me && me->attackedLight))
             why = "Off-hand attack: take the Attack action with your main-hand weapon first.";
-        else if (id == SPELL_THROW && !ThrowableWeapon(p))
+        else if (id == SPELL_THROW && !ThrowableWeapon(p) && (Send(p, "TO"), PushThrowables(p), true))
             why = "Throw: hold a weapon made for throwing in your main hand (dagger, handaxe, spear, light hammer or javelin) - "
                 "or open the throw bar (/bg3 throw) for what's in your bags.";
         else if (id == SPELL_RANGED_ATTACK && !p->GetItemByPos(INVENTORY_SLOT_BAG_0, EQUIPMENT_SLOT_RANGED))
@@ -6595,7 +7338,13 @@ class spell_dnd_generic : public SpellScript
             ;
         else if (int sl = SlotToSpend(p, id, a->slotLevel); sl >= 1 && SlotsLeft(p, sl) <= 0 && !GetCastItem())
             why = IsClass(p, CLASS_DND_WARLOCK) ? std::string("No Pact Magic slots left. A short rest restores them.")
-                : Acore::StringFormat("No level {} spell slots left. Rest to recover them.", sl);
+                : Acore::StringFormat("No level {} spell slots left. Rest to recover them{}.", sl, [&]
+                    {
+                        for (int l = sl + 1; l <= 6; ++l)
+                            if (SlotsLeft(p, l) > 0)
+                                return ", or hold the mouse over the spell to cast it with a higher slot";
+                        return "";
+                    }());
         if (why.empty())
             return SPELL_CAST_OK;
         Error(p, why);
@@ -6650,6 +7399,7 @@ class spell_dnd_generic : public SpellScript
                     ++GetSheet(p).slotsUsed[sl];
                     SaveSheet(p);
                     PushSheet(p);
+                    SpendUpcast(p, info->Id);
                 }
                 if (info->Id == SPELL_HEX && me)
                     me->hexFree = false;
@@ -6681,7 +7431,21 @@ class spell_dnd_generic : public SpellScript
         if (Player* p = GetCaster() ? GetCaster()->ToPlayer() : nullptr)
         {
             if (ActionInfo const* sa = GetAction(GetSpellInfo()->Id))
+            {
                 slotBefore = SlotToSpend(p, GetSpellInfo()->Id, sa->slotLevel);
+                // the level it goes off at: the slot's; a scroll's or a wand's, and an invocation's, the spell's own; a free
+                // repeat (the storm overhead, the spectral weapon) keeps the level it was first cast at
+                if (sa->slotLevel >= 1)
+                {
+                    if (GetCastItem() || (!slotBefore && (GetSpellInfo()->Id == SPELL_FALSE_LIFE || GetSpellInfo()->Id == SPELL_MAGE_ARMOR)))
+                        NoteCastLevel(p, GetSpellInfo()->Id, sa->slotLevel);
+                    else if (slotBefore >= 1)
+                        NoteCastLevel(p, GetSpellInfo()->Id, slotBefore);
+                    if (slotBefore > sa->slotLevel && !GetCastItem() && !IsClass(p, CLASS_DND_WARLOCK))
+                        Narrate(p, nullptr, Acore::StringFormat("{} casts {} with a |cff80c0fflevel {} slot|r.", Who(p),
+                            GetSpellInfo()->SpellName[0], slotBefore));
+                }
+            }
             if (IsSpellAction(GetSpellInfo()->Id))
                 TakeMeta(p, GetSpellInfo()->Id);
             if (GetCastItem() && IsSpellAction(GetSpellInfo()->Id))
@@ -6708,6 +7472,7 @@ class spell_dnd_generic : public SpellScript
                     // (Hex cast again moves the hex: the same concentration, and a free move stays free)
                     if (!(me->concentration == GetSpellInfo()->Id && (GetSpellInfo()->Id == SPELL_HEX ||
                         GetSpellInfo()->Id == SPELL_CALL_LIGHTNING || GetSpellInfo()->Id == SPELL_WITCH_BOLT ||
+                        GetSpellInfo()->Id == SPELL_MOONBEAM ||
                         GetSpellInfo()->Id == SPELL_AURA_OF_VITALITY)))
                         EndConcentration(p, Acore::StringFormat(" - {} casts {}", me->name, SpellName(GetSpellInfo()->Id)));
                     me->concentration = GetSpellInfo()->Id;
@@ -6825,8 +7590,21 @@ class spell_dnd_potion : public SpellScript
         int amount = GetHitHeal();
         PreventHitHeal();                        // not into the thrower: into the friend it lands on
         thrown = true;
-        Dnd::Log(p, Acore::StringFormat("You throw a healing potion to {}.", t->GetName()));
-        Dnd::Log(t, Acore::StringFormat("{} throws you a healing potion.", p->GetName()));
+        p->SetFacingToObject(t);
+        p->HandleEmoteCommand(EMOTE_ONESHOT_ATTACK_THROWN);
+        // it has to reach them: a Dexterity roll against 10 (a 1 always misses, a 20 always lands)
+        int dex = AbilityMod(p, DEX);
+        D20Result r = RollD20(dex, 0);
+        bool hit = r.natural == 20 || (r.natural != 1 && r.total >= 10);
+        std::string roll = Acore::StringFormat("Dexterity {} vs 10 - {}", r.text, hit ? "|cff40ff40caught|r" : "|cffff4040missed|r");
+        Dnd::Narrate(p, t, Acore::StringFormat("{} throws a healing potion to {}: {}", Who(p), Who(t), roll));
+        if (!EncounterOf(t->GetGUID()))
+            Dnd::Log(t, Acore::StringFormat("{} throws you a healing potion: {}", p->GetName(), hit ? "you catch it." : "it smashes at your feet."));
+        if (!hit)
+        {
+            Dnd::Narrate(p, t, "   It smashes at their feet. The potion is lost.");
+            return;
+        }
         ApplyHeal(p, t, amount, GetSpellInfo());
     }
 

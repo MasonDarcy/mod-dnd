@@ -642,6 +642,12 @@ namespace Dnd
                 Unit* u = e.GetUnit(c);
                 uint32 hp = u && !c.downed ? u->GetHealth() : 0;
                 uint32 maxHp = u ? u->GetMaxHealth() : 0;
+                if (Player* wp = u ? u->ToPlayer() : nullptr)
+                    if (BeastForm const* f = WildShapeOf(wp))
+                    {
+                        hp = uint32(std::max(0, GetSheet(wp).tempHp));   // a druid in Wild Shape: the beast's hit points
+                        maxHp = uint32(f->hp);
+                    }
                 bool alive = c.alive && u && u->IsAlive();
                 uint32 kind = (u && u->ToCreature()) ? u->ToCreature()->GetCreatureTemplate()->type : 0;
                 std::string down = !c.downed ? "0" : (c.stable ? "S" : Acore::StringFormat("D{}{}", c.saveOk, c.saveFail));
@@ -762,6 +768,8 @@ namespace Dnd
 
     static Combatant MakeCombatant(Unit* u, std::string& rollText)
     {
+        if (Player* rider = u->ToPlayer())
+            DismountPlayer(rider);               // nobody fights from the saddle
         Combatant c;
         c.guid = u->GetGUID();
         c.player = u->IsPlayer();
@@ -1340,6 +1348,7 @@ namespace Dnd
             PushEconomy(p);
             PushSheet(p);
         }
+        CarryBuffs(e);                       // (last: out of the fight now, the lasting buffs' icons go back up, a fight fewer)
         e.phase = Encounter::PHASE_DONE;
     }
 
@@ -2039,6 +2048,9 @@ namespace Dnd
             if (!u->IsAlive() || e.phase == Encounter::PHASE_DONE)
                 return;                          // (its death moved the fight on)
         }
+        TrickTurnStart(e, c, u);                 // a creature's regeneration and recharges (tools/tricks.py)
+        if (!u->IsAlive() || e.phase == Encounter::PHASE_DONE)
+            return;
         if (SpellTurnStart(e, c, u))
         {
             if (!u->IsAlive() || e.phase == Encounter::PHASE_DONE)
@@ -2982,6 +2994,7 @@ namespace Dnd
             }
         }
 
+        c.movedThisTurn += go;                   // (a running start: Pounce)
         Broadcast(e, Acore::StringFormat("{} moves {:.1f} m{}.", c.name, go,
             bestLen > go + 0.5f ? Acore::StringFormat(" ({:.0f} m path to {})", bestLen, target->GetName()) : ""));
         cr->GetMotionMaster()->Clear();
@@ -3047,6 +3060,7 @@ namespace Dnd
             return;
         }
         cr->SetFacingToObject(target);
+        TrickBonus(e, cr);                       // a potion when it's hurt (its Bonus Action)
         if (e.aiCast >= 0 || CreaturePlanCast(e, cr))
         {
             if (Combatant* me = e.Find(cr->GetGUID()))
@@ -3063,6 +3077,12 @@ namespace Dnd
             e.aiStrikeStage = 0;
             e.phase = Encounter::PHASE_AI_STRIKE;
             e.timer = ROLL_BEAT;
+            return;
+        }
+        // a trick that suits better than an attack (a roar, a breath, a web, a shove...: tools/tricks.py)
+        if (Combatant* me = e.Find(cr->GetGUID()); me && !me->actionUsed && CreatureTrickAct(e, cr, target))
+        {
+            me->actionUsed = true;
             return;
         }
         if (Combatant* me = e.Find(cr->GetGUID()))

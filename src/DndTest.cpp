@@ -317,6 +317,7 @@ namespace
             p->GiveLevel(uint8(o.level));            // OnLevelUp: new spells, hit points
         s.subclass = o.sub;
         ForgetPreBuffs(p->GetGUID());                // (no buff left over from an earlier test)
+        ForgetTalkMemory();                          // (nor a check failed in one)
         EnsureKit(p);
         StripGear(p);
         p->UpdateMaxHealth();
@@ -1815,6 +1816,42 @@ namespace
             Expect(s, "the creature spent its reaction", [](Ctx& c) { return MobC(c)->reactionUsed; });
             ExpectEq(s, "movement spent", [](Ctx& c) { return BotC(c)->moved; }, 5.0, 0.2);
         });
+        // the other way round: a creature that walks out of a player's reach gets swung at (Sanctuary turns it from the
+        // cleric beside it to the wizard 15 m off)
+        add("common.a_creature_leaving_reach_provokes", [=](Script& s)
+        {
+            AddBot(s, { CLERIC, 1 });
+            AddMob(s, { 2.f, 0.f });
+            StartFight(s);
+            Cast(s, SPELL_SANCTUARY, -1);
+            ExpectCastOk(s);
+            Act(s, [](Ctx& c)
+            {
+                Player* a = Bot(c);
+                Player* b = AddBotAt(c, WIZ, 3, a->GetPositionX(), a->GetPositionY() + 15.f);
+                OnPlayerMoved(b, b->GetPosition());
+                Check(c, InCombat(b), "the wizard is in the fight");
+                ClearMsgs();
+            });
+            Rig(s, {}, 1);
+            Act(s, [](Ctx& c)
+            {
+                Player* p = Bot(c);
+                Prep(p, SPELL_END_TURN);
+                p->CastSpell(p, SPELL_END_TURN, false);
+            });
+            // (the wizard joined late: it goes before or after the creature) - through the wizard's turn too, back to the cleric
+            s.Until([](Ctx& c) { return IsTurnOf(Bot(c, 1)); }, "the wizard's turn", 30000);
+            Act(s, [](Ctx& c)
+            {
+                Player* w = Bot(c, 1);
+                Prep(w, SPELL_END_TURN);
+                w->CastSpell(w, SPELL_END_TURN, false);
+            });
+            s.Until([](Ctx& c) { return IsTurnOf(Bot(c)); }, "the cleric's turn again (the creature has moved)", 30000);
+            ExpectSaw(s, "can't bring itself to attack");
+            ExpectSaw(s, "makes an Opportunity Attack against");
+        });
         add("common.disengage_prevents_opportunity_attack", [=](Script& s)
         {
             AddBot(s, wiz1);
@@ -2076,6 +2113,138 @@ namespace
             ExpectDrop(s, 9, 0, "3 darts x (1d4 (2) + 1), no attack roll");
             ExpectEq(s, "1st-level slots used", [](Ctx& c) { return GetSheet(Bot(c)).slotsUsed[1]; }, 1);
         });
+        // upcasting (the slot picked on the action bar: ArmUpcast). A 2nd-level slot: four darts x (1d4 (2) + 1) = 12; the
+        // 2nd-level slot goes, the 1st-level ones stay; and the pick is used up - the next one is three darts again
+        add("upcast.magic_missile_with_a_second_level_slot", [=](Script& s)
+        {
+            AddBot(s, { WIZ, 3 });
+            AddMob(s, { 8.f, 0.f, Stats(HUMANOID, 30, 200) });
+            StartFight(s);
+            Rig(s, {}, 2);
+            Act(s, [](Ctx& c) { ArmUpcast(Bot(c), SPELL_MAGIC_MISSILE, 2); });
+            ExpectSaw(s, "UC^");
+            Cast(s, SPELL_MAGIC_MISSILE);
+            ExpectCastOk(s);
+            ExpectDrop(s, 12, 0, "four darts x 3");
+            Act(s, [](Ctx& c)
+            {
+                CheckEq(c, GetSheet(Bot(c)).slotsUsed[2], 1, "a 2nd-level slot");
+                CheckEq(c, GetSheet(Bot(c)).slotsUsed[1], 0, "no 1st-level slot");
+                CheckEq(c, SlotToSpend(Bot(c), SPELL_MAGIC_MISSILE, 1), 1, "the pick is used up");
+            });
+        });
+        // a level 5 wizard has no 4th-level slots: Fireball goes off as it is (8d6, all 1s)
+        add("upcast.no_slot_of_that_level", [=](Script& s)
+        {
+            AddBot(s, { WIZ, 5 });
+            AddMob(s, { 10.f, 0.f, Stats(HUMANOID, 12, 200) });
+            StartFight(s);
+            Rig(s, {}, 1);
+            Act(s, [](Ctx& c) { ArmUpcast(Bot(c), SPELL_FIREBALL, 4); });
+            Cast(s, SPELL_FIREBALL);
+            ExpectDrop(s, 8, 0, "8d6 all 1s");
+            ExpectEq(s, "a 3rd-level slot", [](Ctx& c) { return GetSheet(Bot(c)).slotsUsed[3]; }, 1);
+        });
+        // Scorching Ray with a 3rd-level slot: four rays x 2d6 (4) = 16
+        add("upcast.scorching_ray_has_another_ray", [=](Script& s)
+        {
+            AddBot(s, { WIZ, 5 });
+            AddMob(s, { 8.f, 0.f, Stats(HUMANOID, 10, 200) });
+            StartFight(s);
+            Rig(s, { 15, 15, 2, 2, 15, 15, 2, 2, 15, 15, 2, 2, 15, 15, 2, 2 });
+            Act(s, [](Ctx& c) { ArmUpcast(Bot(c), SPELL_SCORCHING_RAY, 3); });
+            Cast(s, SPELL_SCORCHING_RAY);
+            ExpectCastOk(s);
+            ExpectDrop(s, 16, 0, "four rays x 2d6 (4)");
+            ExpectEq(s, "a 3rd-level slot", [](Ctx& c) { return GetSheet(Bot(c)).slotsUsed[3]; }, 1);
+        });
+        // Hold Person with a 3rd-level slot takes a second person, within 9 m of the first (both fail on a 1)
+        add("upcast.hold_person_takes_two", [=](Script& s)
+        {
+            AddBot(s, { WIZ, 5 });
+            AddMob(s, { 8.f, -1.f });
+            AddMob(s, { 8.f, 2.f });
+            StartFight(s);
+            Rig(s, {}, 1);
+            Act(s, [](Ctx& c) { ArmUpcast(Bot(c), SPELL_HOLD_PERSON, 3); });
+            Cast(s, SPELL_HOLD_PERSON);
+            ExpectCastOk(s);
+            Act(s, [](Ctx& c)
+            {
+                Check(c, MobC(c, 0)->held, "the first is held");
+                Check(c, MobC(c, 1)->held, "and the second");
+            });
+        });
+        // a warlock's slots are all one level: nothing to pick
+        add("upcast.not_for_warlocks", [=](Script& s)
+        {
+            AddBot(s, BotOpt{ LOCK, 3, "Fiend", { "inv:Agonizing Blast", "inv:Searing Blast", "pact:Tome" } });
+            Act(s, [](Ctx& c)
+            {
+                ArmUpcast(Bot(c), SPELL_ARMOR_OF_AGATHYS, 3);
+                CheckEq(c, SlotToSpend(Bot(c), SPELL_ARMOR_OF_AGATHYS, 1), 2, "the pact level");
+            });
+        });
+        // mounts: everyone knows their people's; a fight puts you on your feet, and nobody mounts in one
+        // a full bottom left bar: a new button goes on the bottom right one (48-59), and what sat on the hidden stance bar
+        // (72-83) is brought back to where it shows
+        // three of a thing that doesn't stack, and room for one: one in the bags, two in the post - none lost
+        add("treats.full_bags_send_the_rest_by_post", [=](Script& s)
+        {
+            AddBot(s, wiz1);
+            Act(s, [](Ctx& c)
+            {
+                Player* p = Bot(c);
+                for (int i = 0; i < 40 && p->CanStoreNewItem(NULL_BAG, NULL_SLOT, *std::make_unique<ItemPosCountVec>(), 2139, 2) ==
+                    EQUIP_ERR_OK; ++i)
+                    p->AddItem(2139, 1);             // daggers until there's room for one thing more
+                uint32 before = p->GetItemCount(6537, true);
+                uint32 mails = p->GetMailSize();
+                GiveOrMail(p, 6537, 3);
+                CheckEq(c, double(p->GetItemCount(6537, true) - before), 1, "one fits");
+                Check(c, Saw("x2 were sent to your mailbox"), "and the other two are sent on");
+                CheckEq(c, double(p->GetMailSize() - mails), 1, "in one letter");
+            });
+        });
+        add("mount.its_button_is_on_a_bar_that_shows", [=](Script& s)
+        {
+            AddBot(s, wiz1);
+            Act(s, [](Ctx& c)
+            {
+                Player* p = Bot(c);
+                for (uint8 b = 48; b < 84; ++b)
+                    p->removeActionButton(b);
+                for (uint8 b = 60; b < 72; ++b)
+                    p->addActionButton(b, SPELL_DASH, ACTION_BUTTON_SPELL);
+                p->addActionButton(72, MountSpellOf(p), ACTION_BUTTON_SPELL);
+                EnsureKit(p);
+                Check(c, !p->GetActionButton(72), "nothing left on the hidden bar");
+                ActionButton const* ab = p->GetActionButton(48);
+                Check(c, ab && ab->GetAction() == MountSpellOf(p), "the mount is first on the bottom right bar");
+            });
+        });
+        add("mount.a_fight_dismounts", [=](Script& s)
+        {
+            AddBot(s, wiz1);
+            Act(s, [](Ctx& c)
+            {
+                Player* p = Bot(c);
+                Check(c, p->HasSpell(MountSpellOf(p)), "the mount is known");
+                std::string why;
+                Check(c, CanMount(p, why), "may mount between fights");
+                p->AddAura(MountSpellOf(p), p);
+                Check(c, p->HasAuraType(SPELL_AURA_MOUNTED) && p->IsMounted(), "mounted");
+            });
+            AddMob(s, { 4.f, 0.f });
+            StartFight(s);
+            Act(s, [](Ctx& c)
+            {
+                Player* p = Bot(c);
+                Check(c, !p->IsMounted() && !p->HasAuraType(SPELL_AURA_MOUNTED), "on foot in the fight");
+                std::string why;
+                Check(c, !CanMount(p, why) && !why.empty(), "and can't mount in it");
+            });
+        });
         add("wizard.burning_hands_and_running_out_of_slots", [=](Script& s)
         {
             AddBot(s, wiz1);
@@ -2242,6 +2411,23 @@ namespace
             Cast(s, SPELL_ATTACK);
             ExpectSaw(s, "target held: advantage");
             ExpectDrop(s, 7, 0, "melee vs held from close by is a crit: 2d6 (4+4) - 1");
+        });
+        // "close by" is normal melee reach, not hugging distance: 3.5 m off, a hit on the held one is still critical
+        add("wizard.held_crit_from_anywhere_in_reach", [=](Script& s)
+        {
+            AddBot(s, { WIZ, 3 });
+            Act(s, [](Ctx& c) { Equip(Bot(c), EQUIPMENT_SLOT_MAINHAND, 35); });
+            AddMob(s, { 3.5f, 0.f, Stats(HUMANOID) });
+            StartFight(s);
+            Rig(s, { 1, 1 });
+            Cast(s, SPELL_HOLD_PERSON);
+            ExpectCastOk(s);
+            Rig(s, {}, 1);
+            NextTurn(s, true);
+            Expect(s, "held, 3.5 m off", [](Ctx& c) { return MobC(c)->held && Bot(c)->GetExactDist(Mob(c)) > 3.f; });
+            Rig(s, { 15, 15 }, 4);
+            Cast(s, SPELL_ATTACK);
+            ExpectDrop(s, 7, 0, "a crit from 3.5 m: 2d6 (4+4) - 1");
         });
         add("wizard.hold_person_not_on_beasts", [=](Script& s)
         {
@@ -2649,12 +2835,12 @@ namespace
         {
             AddBot(s, fig4);
             Act(s, pick("feat^Tavern Brawler^STR"));
-            Act(s, [](Ctx& c) { Equip(Bot(c), EQUIPMENT_SLOT_RANGED, 25861); });      // a throwing axe (2d2)
+            Act(s, [](Ctx& c) { Equip(Bot(c), EQUIPMENT_SLOT_RANGED, 25861); });      // a throwing axe (a handaxe: 1d6)
             AddMob(s, { 8.f, 0.f, Stats(HUMANOID, 12) });
             StartFight(s);
-            Rig(s, { 4, 4 }, 2);
+            Rig(s, { 4 }, 4);
             Cast(s, SPELL_RANGED_ATTACK);
-            ExpectDrop(s, 10, 0, "hits AC 12 with 4 + 2 + 3 + 3; 2d2 (4) + STR 3 + 3 again");
+            ExpectDrop(s, 10, 0, "hits AC 12 with 4 + 2 + 3 + 3; 1d6 (4) + STR 3 + 3 again");
         });
         // Throw: the main-hand weapon at range. A handaxe from 8 m: 9 + STR 3 + prof 2 = 14 hits AC 12; 1d6 (4) + 3 = 7
         add("action.throw_a_handaxe", [=](Script& s)
@@ -6385,7 +6571,7 @@ namespace
             ExpectEq(s, "CHA save +5", [](Ctx& c) { return SaveBonus(Bot(c), CHA); }, 5);
             ExpectEq(s, "spell DC 8 + 2 + CHA 3", [](Ctx& c) { return SpellSaveDC(Bot(c)); }, 13);
             ExpectEq(s, "one 1st-level pact slot", [](Ctx& c) { return SlotsMax(Bot(c), 1) * 10 + SlotsMax(Bot(c), 2); }, 10);
-            AddBot(s, lockAt(3, "Fiend", { "inv:Agonizing Blast", "inv:Repelling Blast", "pact:Tome" }));
+            AddBot(s, lockAt(3, "Fiend", { "inv:Agonizing Blast", "inv:Searing Blast", "pact:Tome" }));
             ExpectEq(s, "level 3: two 2nd-level slots, no 1st", [](Ctx& c)
             {
                 Player* p = ObjectAccessor::FindPlayer(c.bots[1]);
@@ -6409,7 +6595,7 @@ namespace
                 return !p->HasSpell(SPELL_FIRE_BOLT) && !p->HasSpell(SPELL_HOLD_PERSON) && !p->HasSpell(SPELL_VAMPIRIC_TOUCH) &&
                     !p->HasSpell(SPELL_MAGIC_MISSILE) && !p->HasSpell(SPELL_DISSONANT_WHISPERS);
             });
-            AddBot(s, lockAt(3, "Fiend", { "inv:Agonizing Blast", "inv:Repelling Blast", "pact:Tome" }));
+            AddBot(s, lockAt(3, "Fiend", { "inv:Agonizing Blast", "inv:Searing Blast", "pact:Tome" }));
             Expect(s, "L3: Hold Person, Misty Step, Shatter, Scorching Ray; the Tome's cantrips", [](Ctx& c)
             {
                 Player* p = ObjectAccessor::FindPlayer(c.bots[1]);
@@ -6457,7 +6643,7 @@ namespace
         });
         add("warlock.pact_slots_come_back_on_a_short_rest", [=](Script& s)
         {
-            AddBot(s, lockAt(3, "Fiend", { "inv:Agonizing Blast", "inv:Repelling Blast", "pact:Tome" }));
+            AddBot(s, lockAt(3, "Fiend", { "inv:Agonizing Blast", "inv:Searing Blast", "pact:Tome" }));
             Cast(s, SPELL_ARMOR_OF_AGATHYS, -1);
             ExpectCastOk(s);
             ExpectEq(s, "a 2nd-level pact slot spent", [](Ctx& c) { return GetSheet(Bot(c)).slotsUsed[2]; }, 1);
@@ -6778,6 +6964,29 @@ namespace
                 Player* p = Bot(c);
                 return WildShapeOf(p) && ArmorClass(p) == 13 && GetSheet(p).tempHp == 11 && Speed(p) == 12.f;
             });
+            Act(s, [](Ctx& c)
+            {
+                ClearMsgs();
+                PushSheet(Bot(c));
+                PushOrder(*Enc(c));
+                bool sheet = false, card = false;
+                for (std::string const& m : sMsgs)
+                {
+                    if (m.rfind("S^", 0) == 0 && m.size() > 3 && m.substr(m.size() - 3) == ":11")
+                        sheet = true;                    // "...^Wolf:11": the HUD shows the beast
+                    if (m.rfind("O^", 0) == 0)
+                    {
+                        std::vector<std::string> f = Split(m, '^');
+                        if (f.size() > 9 && f[9] == "1" && f[3] == "11" && f[4] == "11")
+                            card = true;                 // the druid's own card: the wolf's 11 / 11
+                    }
+                }
+                Check(c, sheet, "the sheet names the beast and its pool");
+                Check(c, card, "the turn order shows the wolf's hit points");
+                Aura* a = Bot(c)->GetAura(STATUS_WILD_SHAPE);
+                Check(c, a && a->GetStackAmount() == 11, "the Wild Shape buff counts the wolf's 11");
+                CheckEq(c, OwnTempHp(Bot(c)), 0, "what a save keeps: the druid's own temporary HP, not the wolf's 11");
+            });
             Act(s, [](Ctx& c) { BotC(c)->actionUsed = false; });
             Cast(s, SPELL_PRODUCE_FLAME);
             ExpectRefused(s, "can't cast spells in beast form");
@@ -6793,6 +7002,7 @@ namespace
                 ApplyDamage(d);
                 CheckEq(c, double(hp) - double(p->GetHealth()), 4, "15 damage: the wolf's 11, then 4 of the druid's");
                 Check(c, !WildShapeOf(p), "and the druid is back in their own shape");
+                Check(c, !p->HasAura(STATUS_WILD_SHAPE), "the buff is gone");
             });
         });
         add("druid.moon_bear_attacks_twice", [=](Script& s)
@@ -7852,9 +8062,9 @@ namespace
         });
         add("loot.drops_come_from_the_stat_block", [=](Script& s)
         {
-            // tools/loot.py: a Frostmane outrider (XP 50) has a purse (70%: XP to 3 x XP copper) and, now and then, its
-            // spear (a glaive, 4%); a winter wolf leaves a trophy and never coin; Old Icebeard, a boss, always leaves one
-            // thing worth having
+            // tools/loot.py: a Frostmane outrider (XP 50) has a purse (70%: XP to 3 x XP copper, x10 in a level-2 zone) and, now and then, its
+            // spear (a glaive, 10%); a winter wolf leaves a trophy and never coin; Old Icebeard, a boss, always leaves a
+            // potion, scroll or flask, and always a magic item
             Act(s, [](Ctx& c)
             {
                 CreatureStats const* troll = GetStats(1120);
@@ -7864,18 +8074,34 @@ namespace
                 if (!troll || !wolf || !boss)
                     return;
                 CheckEq(c, troll->coinChance, 70, "the outrider's purse: 70%");
-                CheckEq(c, troll->coinMin, 50, "50 copper at least");
-                CheckEq(c, troll->coinMax, 150, "150 at most");
+                CheckEq(c, troll->coinMin, 500, "XP 50 x 10 (a level-2 zone): 500 copper at least");
+                CheckEq(c, troll->coinMax, 1500, "1500 at most");
                 bool spear = false;
                 for (CreatureDrop const& d : troll->drops)
-                    spear |= d.items.size() == 1 && d.items[0] == 15810 && std::fabs(d.chance - 4.f) < 0.01f;
-                Check(c, spear, "its spear: a glaive, 4%");
+                    spear |= d.items.size() == 1 && d.items[0] == 15810 && std::fabs(d.chance - 10.f) < 0.01f;
+                Check(c, spear, "its spear: a glaive, 10%");
                 CheckEq(c, wolf->coinMax, 0, "a wolf has no purse");
                 Check(c, !wolf->drops.empty() && wolf->drops[0].chance == 60.f, "but a trophy, 60%");
                 bool sure = false;
                 for (CreatureDrop const& d : boss->drops)
                     sure |= d.chance >= 100.f;
                 Check(c, sure, "the boss always leaves something");
+                bool magic = false;              // every item of one of its sure drops is a rewritten magic one (green or blue)
+                for (CreatureDrop const& d : boss->drops)
+                    magic |= d.chance >= 100.f && !d.items.empty() && std::all_of(d.items.begin(), d.items.end(), [](uint32 item)
+                    {
+                        ItemTemplate const* t = sObjectMgr->GetItemTemplate(item);
+                        return t && t->Quality >= 2 && t->Class != ITEM_CLASS_CONSUMABLE;
+                    }) ;
+                magic |= std::any_of(boss->drops.begin(), boss->drops.end(), [](CreatureDrop const& d)
+                {
+                    return d.chance >= 100.f && std::any_of(d.items.begin(), d.items.end(), [](uint32 item)
+                    {
+                        ItemTemplate const* t = sObjectMgr->GetItemTemplate(item);
+                        return t && t->Class == ITEM_CLASS_WEAPON && t->Quality >= 3;
+                    });
+                });
+                Check(c, magic, "and always a magic item");
             });
         });
 
@@ -8172,16 +8398,77 @@ namespace
             Act(s, [](Ctx&) { sMsgs.clear(); });
             Cast(s, SPELL_BLESS, -1);                            // no fight yet
             ExpectCastOk(s);
-            ExpectSaw(s, "into the next fight");
-            Expect(s, "the Blessed icon is up already, counting down its minute", [](Ctx& c)
+            ExpectSaw(s, "for the next 3 fights");
+            Expect(s, "the Blessed icon is up already, showing its 3 fights", [](Ctx& c)
             {
                 Aura* a = Bot(c)->GetAura(STATUS_BLESSED);
-                return a && a->GetDuration() > 0 && a->GetDuration() <= 60 * IN_MILLISECONDS;
+                return a && a->GetStackAmount() == 3;
             });
             StartFight(s);
             Expect(s, "blessed as the fight starts, under the cleric's concentration", [](Ctx& c)
             {
                 return BotC(c)->blessedBy == Bot(c)->GetGUID() && BotC(c)->concentration == SPELL_BLESS;
+            });
+        });
+        // a buff lasts three fights (the one it's cast in or carried into counts), its icon showing how many are left;
+        // a long rest ends it
+        add("cleric.bless_lasts_three_fights", [=](Script& s)
+        {
+            AddBot(s, { CLERIC, 1 });
+            MobOpt stuck{ 2.f, 0.f };
+            stuck.st.speed = 0.f;
+            AddMob(s, stuck);
+            Cast(s, SPELL_BLESS, -1);                            // before the first fight
+            ExpectCastOk(s);
+            for (int fight = 1; fight <= 4; ++fight)
+            {
+                StartFight(s);
+                Expect(s, Acore::StringFormat("fight {}: {}", fight, fight <= 3 ? "blessed" : "not blessed any more"), [fight](Ctx& c)
+                {
+                    return BotC(c)->blessedBy.IsEmpty() == (fight > 3);
+                });
+                Act(s, [](Ctx& c)
+                {
+                    DamageCtx d;
+                    d.attacker = Bot(c);
+                    d.victim = Mob(c);
+                    d.amount = 1000000;
+                    d.type = DMG_FORCE;
+                    ApplyDamage(d);
+                });
+                s.Until([](Ctx& c) { return !InCombat(Bot(c)); }, "the fight to be won", 6000);
+                if (fight < 3)
+                    Expect(s, Acore::StringFormat("after fight {}: the icon shows {} left", fight, 3 - fight), [fight](Ctx& c)
+                    {
+                        Aura* a = Bot(c)->GetAura(STATUS_BLESSED);
+                        return a && a->GetStackAmount() == uint8(3 - fight);
+                    });
+                if (fight == 3)
+                {
+                    Expect(s, "after its third fight: gone, icon and concentration", [](Ctx& c)
+                    {
+                        return !Bot(c)->HasAura(STATUS_BLESSED) && !Bot(c)->HasAura(STATUS_CONCENTRATING);
+                    });
+                    ExpectSaw(s, "Bless wears off");
+                }
+                Act(s, [](Ctx& c) { c.mobs.erase(c.mobs.begin()); });   // (the next fight is with a new one)
+                AddMob(s, stuck);
+            }
+        });
+        add("cleric.a_long_rest_ends_a_lasting_buff", [=](Script& s)
+        {
+            AddBot(s, { CLERIC, 1 });
+            MobOpt stuck{ 2.f, 0.f };
+            stuck.st.speed = 0.f;
+            AddMob(s, stuck);
+            Cast(s, SPELL_BLESS, -1);
+            ExpectCastOk(s);
+            Act(s, [](Ctx& c) { LongRest(Bot(c)); });
+            Expect(s, "the icon is gone", [](Ctx& c) { return !Bot(c)->HasAura(STATUS_BLESSED); });
+            StartFight(s);
+            Expect(s, "and the next fight starts unblessed, nothing held", [](Ctx& c)
+            {
+                return BotC(c)->blessedBy.IsEmpty() && BotC(c)->concentration == 0;
             });
         });
         add("cleric.a_second_concentration_spell_ends_the_first_before_a_fight", [=](Script& s)
@@ -8620,7 +8907,7 @@ namespace
         });
         add("warlock.pact_of_the_blade", [=](Script& s)
         {
-            AddBot(s, lockAt(3, "Fiend", { "inv:Agonizing Blast", "inv:Repelling Blast", "pact:Blade" }));
+            AddBot(s, lockAt(3, "Fiend", { "inv:Agonizing Blast", "inv:Searing Blast", "pact:Blade" }));
             Act(s, [](Ctx& c) { Equip(Bot(c), EQUIPMENT_SLOT_MAINHAND, 35); });
             AddMob(s, {});
             StartFight(s);
@@ -8630,7 +8917,7 @@ namespace
         });
         add("warlock.thirsting_blade", [=](Script& s)
         {
-            AddBot(s, lockAt(5, "Fiend", { "inv:Agonizing Blast", "inv:Repelling Blast", "pact:Blade", "inv:Thirsting Blade" }));
+            AddBot(s, lockAt(5, "Fiend", { "inv:Agonizing Blast", "inv:Searing Blast", "pact:Blade", "inv:Thirsting Blade" }));
             Act(s, [](Ctx& c) { Equip(Bot(c), EQUIPMENT_SLOT_MAINHAND, 35); });
             AddMob(s, {});
             StartFight(s);
@@ -8945,7 +9232,7 @@ namespace
                             else if (kind == "meta")
                                 out = { "Quickened", "Twinned", "Heightened", "Empowered" };
                             else if (kind == "inv")
-                                out = { "Thirsting Blade", "Agonizing Blast", "Repelling Blast", "Armor of Shadows", "Fiendish Vigour",
+                                out = { "Thirsting Blade", "Agonizing Blast", "Searing Blast", "Armor of Shadows", "Fiendish Vigour",
                                     "Beguiling Influence" };
                             else if (kind == "pact")
                                 out = sub % 2 ? std::vector<std::string>{ "Tome", "Blade" } : std::vector<std::string>{ "Blade", "Tome" };
@@ -9329,26 +9616,71 @@ namespace
             Cast(s, SPELL_SHORT_REST, -1);
             ExpectEq(s, "ki spent", [](Ctx& c) { return GetSheet(Bot(c)).kiUsed; }, 0);
         });
-        add("warlock.repelling_blast", [=](Script& s)
+        // Moonbeam cast again while it's held: the beam moves (one area, at the new spot), no second slot, and burns what's
+        // there (every save fails, every die a 1)
+        add("druid.moonbeam_moves", [=](Script& s)
         {
-            AddBot(s, lockAt(2, "Fiend", { "inv:Repelling Blast", "inv:Agonizing Blast" }));
-            MobOpt rooted = distant8;
-            rooted.st.speed = 0.f;
-            AddMob(s, rooted);
+            AddBot(s, { DRUID, 3 });
+            MobOpt a{ 8.f, 0.f }, b{ 8.f, 8.f };
+            a.st.speed = b.st.speed = 0.f;
+            AddMob(s, a);
+            AddMob(s, b);
+            StartFight(s);
+            Rig(s, {}, 1);
+            CastAt(s, SPELL_MOONBEAM, 8.f, 0.f);
+            ExpectCastOk(s);
+            Act(s, [](Ctx& c)
+            {
+                CheckEq(c, GetSheet(Bot(c)).slotsUsed[2], 1, "one 2nd-level slot");
+                c.v["hp1"] = float(Mob(c, 1)->GetHealth());
+                BotC(c)->actionUsed = false;             // (a new turn's Action)
+            });
+            CastAt(s, SPELL_MOONBEAM, 8.f, 8.f);
+            ExpectCastOk(s);
+            Act(s, [](Ctx& c)
+            {
+                CheckEq(c, GetSheet(Bot(c)).slotsUsed[2], 1, "moving it took no slot");
+                Encounter* e = EncounterOf(Bot(c)->GetGUID());
+                int beams = 0;
+                for (Area const& a : e->areas)
+                    if (a.spellId == SPELL_MOONBEAM)
+                    {
+                        ++beams;
+                        Check(c, a.pos.GetExactDist2d(Mob(c, 1)) < 2.f, "the beam is on the second creature");
+                    }
+                CheckEq(c, beams, 1, "one beam");
+                Check(c, float(Mob(c, 1)->GetHealth()) < c.v["hp1"], "and it burns there");
+                Check(c, BotC(c)->concentration == SPELL_MOONBEAM, "still concentrating");
+            });
+        });
+        // Searing Blast (it was Repelling Blast's push): +2 to each beam, with Agonizing Blast's CHA; nobody moves
+        add("warlock.searing_blast", [=](Script& s)
+        {
+            AddBot(s, lockAt(2, "Fiend", { "inv:Searing Blast", "inv:Agonizing Blast" }));
+            AddMob(s, distant8);
             StartFight(s);
             Rig(s, { 15, 15 }, 4);
+            Act(s, [](Ctx& c) { c.v["dist"] = Bot(c)->GetExactDist2d(Mob(c)); });
             Cast(s, SPELL_ELDRITCH_BLAST);
             s.Wait(1500);
-            ExpectDrop(s, 7, 0, "4 + CHA 3 (Agonizing Blast)");
-            Expect(s, "pushed 3 m further off", [](Ctx& c) { return Bot(c)->GetExactDist2d(Mob(c)) > 10.f; });
-            // it's driven back, not turned round: it lands still facing the warlock (a jump spline otherwise faces
-            // where it lands)
-            Expect(s, "still facing the warlock", [](Ctx& c) { return Mob(c)->HasInArc(float(M_PI) / 2.f, Bot(c)); });
+            ExpectDrop(s, 9, 0, "1d10 (4) + CHA 3 (Agonizing Blast) + 2 (Searing Blast)");
+            Expect(s, "not pushed", [](Ctx& c) { return std::fabs(Bot(c)->GetExactDist2d(Mob(c)) - c.v["dist"]) < 1.f; });
+        });
+        // an old pick of Repelling Blast loads as Searing Blast
+        add("warlock.repelling_blast_becomes_searing_blast", [=](Script& s)
+        {
+            AddBot(s, lockAt(2, "Fiend", { "inv:Repelling Blast", "inv:Agonizing Blast" }));
+            Act(s, [](Ctx& c)
+            {
+                SaveSheet(Bot(c));
+                LoadSheet(Bot(c));
+                Check(c, HasInvocation(Bot(c), "Searing Blast") && !HasInvocation(Bot(c), "Repelling Blast"), "renamed on load");
+            });
         });
         add("warlock.beguiling_influence", [=](Script& s)
         {
-            AddBot(s, lockAt(2, "Fiend", { "inv:Agonizing Blast", "inv:Repelling Blast" }));
-            AddBot(s, lockAt(2, "Fiend", { "inv:Beguiling Influence", "inv:Repelling Blast" }));
+            AddBot(s, lockAt(2, "Fiend", { "inv:Agonizing Blast", "inv:Searing Blast" }));
+            AddBot(s, lockAt(2, "Fiend", { "inv:Beguiling Influence", "inv:Searing Blast" }));
             ExpectEq(s, "Persuasion without it: CHA 3", [](Ctx& c) { return SkillBonusByName(Bot(c, 0), "Persuasion"); }, 3);
             ExpectEq(s, "with it: CHA 3 + proficiency 2", [](Ctx& c) { return SkillBonusByName(Bot(c, 1), "Persuasion"); }, 5);
             ExpectEq(s, "Deception too", [](Ctx& c) { return SkillBonusByName(Bot(c, 1), "Deception"); }, 5);
@@ -10092,6 +10424,102 @@ namespace
                 Check(c, Saw("IE"), "the list ends");
             });
         });
+        // the sheet really reaches the database, every resource with it (a column too narrow once refused every save)
+        // falling: 1d6 Bludgeoning a 9 m (20d6 at most), through the engine - a player measured from their
+        // movement, a creature shoved off a ledge on landing
+        add("fall.the_dice_follow_the_drop", [=](Script& s)
+        {
+            Act(s, [](Ctx& c)
+            {
+                CheckEq(c, FallDice(8.f), 0, "8 m: nothing");
+                CheckEq(c, FallDice(9.f), 1, "9 m: 1d6");
+                CheckEq(c, FallDice(30.f), 3, "30 m: 3d6");
+                CheckEq(c, FallDice(200.f), 20, "200 m: 20d6, the most");
+            });
+        });
+        add("fall.a_player_lands_hard", [=](Script& s)
+        {
+            AddBot(s, { FIGHTER, 3 });
+            Act(s, [](Ctx& c)
+            {
+                Player* p = Bot(c);
+                float z = p->GetPositionZ();
+                auto fall = [&](float from)
+                {
+                    MovementInfo m;
+                    m.pos.Relocate(p->GetPositionX(), p->GetPositionY(), z + from);
+                    m.SetMovementFlags(MOVEMENTFLAG_FALLING);
+                    PlayerFallMove(p, m, MSG_MOVE_HEARTBEAT);
+                    m.pos.Relocate(p->GetPositionX(), p->GetPositionY(), z);
+                    m.SetMovementFlags(0);
+                    PlayerFallMove(p, m, MSG_MOVE_FALL_LAND);
+                };
+                uint32 hp = p->GetHealth();
+                fall(8.f);
+                CheckEq(c, int(p->GetHealth()), int(hp), "an 8 m drop: unhurt");
+                sDice.assign({ 4 });
+                fall(10.f);
+                CheckEq(c, int(p->GetHealth()), int(hp) - 4, "a 10 m drop: 1d6 (4)");
+                sDice.assign({ 6, 6, 6, 6, 6, 6, 6, 6, 6, 6 });
+                fall(90.f);
+                Check(c, !p->IsAlive() || IsDowned(p), "a 90 m drop: 10d6 (60) - down or dead");
+            });
+        });
+        // a teleport isn't a fall: raised at a graveyard far below where you fell, nothing happens
+        add("fall.a_teleport_is_not_a_fall", [=](Script& s)
+        {
+            AddBot(s, { FIGHTER, 3 });
+            Act(s, [](Ctx& c)
+            {
+                Player* p = Bot(c);
+                float x = p->GetPositionX(), y = p->GetPositionY(), z = p->GetPositionZ();
+                uint32 hp = p->GetHealth();
+                MovementInfo m;
+                m.pos.Relocate(x, y, z + 30.f);
+                m.SetMovementFlags(MOVEMENTFLAG_FALLING);
+                PlayerFallMove(p, m, MSG_MOVE_HEARTBEAT);  // falling up there...
+                m.pos.Relocate(x + 300.f, y, z);
+                m.SetMovementFlags(0);
+                PlayerFallMove(p, m, MSG_MOVE_FALL_LAND);  // ...lands 300 m away (the graveyard)
+                CheckEq(c, int(p->GetHealth()), int(hp), "no damage: that was a teleport");
+            });
+        });
+        add("fall.a_creature_can_die_of_it", [=](Script& s)
+        {
+            AddBot(s, { FIGHTER, 3 });
+            AddMob(s, { 3.f, 0.f, Stats(BEAST, 10, 10) });
+            StartFight(s);
+            Act(s, [](Ctx& c)
+            {
+                sDice.assign({ 6, 6, 6, 6 });
+                FallDamage(Mob(c), 36.f, Bot(c));            // shoved off a 36 m ledge: 4d6 (24)
+            });
+            Expect(s, "it's dead", [](Ctx& c) { return !Mob(c)->IsAlive(); });
+            ExpectSaw(s, "falls 36 m");
+        });
+        add("sheet.is_saved_to_the_database", [=](Script& s)
+        {
+            AddBot(s, { FIGHTER, 1 });
+            Act(s, [](Ctx& c)
+            {
+                Player* p = Bot(c);
+                Sheet& sh = GetSheet(p);
+                sh.created = true;
+                sh.heroic = 1;                               // (the last of the resources)
+                sh.wrathUsed = 1;
+                SaveSheet(p);
+            });
+            s.Wait(1500);
+            Expect(s, "the row is there, created, with Inspiration at the end of its resources", [](Ctx& c)
+            {
+                QueryResult r = CharacterDatabase.Query("SELECT created, res FROM dnd_character WHERE guid = {}",
+                    Bot(c)->GetGUID().GetCounter());
+                if (!r)
+                    return false;
+                std::string res = r->Fetch()[1].Get<std::string>();
+                return r->Fetch()[0].Get<bool>() && res.size() >= 4 && res.substr(res.size() - 4) == ",1,1";
+            });
+        });
         add("sheet.the_magic_worn_is_listed", [=](Script& s)
         {
             // the sheet's Magic Items (SG^ lines): an attuned item with what it does, a +1 weapon with its bonus spelled
@@ -10680,6 +11108,373 @@ namespace
         });
         // throwing from the bags (DndSpells.cpp ThrowFromBag): junk is an improvised weapon - its dice and Strength, no
         // proficiency - an Action; what doesn't break lands by the target, to be picked up again
+        // creature tricks (DndSpells.cpp; tools/tricks.py): 5e monster traits and actions, each to its rule
+        auto tricked = [](std::vector<CreatureTrick> t, int ac = 10, int hp = 300)
+        {
+            MobOpt o{ 2.f, 0.f, Stats(HUMANOID, ac, hp) };
+            o.st.tricks = t;
+            return o;
+        };
+        auto trick = [](char const* kind, int dc = 0, int n = 0, char const* dice = "", DmgType type = DMG_FIRE)
+        {
+            CreatureTrick t;
+            t.kind = kind;
+            t.dc = dc;
+            t.n = n;
+            if (*dice)
+                t.dice = Dice::Parse(dice);
+            t.type = type;
+            return t;
+        };
+        // a scene's tell (DndDialogue.cpp ReadTheScene; tools/tells_coldridge.py): the opening shows the tier your
+        // passive look reaches - 10 + the better of Perception and Insight - and teaches its clue
+        add("dialogue.a_scenes_tell_is_read_by_your_passive_look", [=](Script& s)
+        {
+            WorldSetup(s, 1, 5.f, FIGHTER, 1);
+            Act(s, [](Ctx& c)
+            {
+                if (Skipped(c))
+                    return;
+                Player* p = Bot(c);
+                sMsgs.clear();
+                StartDialogue(p, Mob(c, 0));
+                AckTeleport(p);
+                Check(c, InDialogue(p), "the wolves' talk opens");
+                int score = 10 + std::max(SkillBonusByName(p, "Perception"), SkillBonusByName(p, "Insight"));
+                char const* want = score >= 15 ? "half-buried in the drift" : score >= 12 ? "Ribs like a washboard" :
+                    "Two pups, all teeth";
+                Check(c, Saw(want), Acore::StringFormat("passive {}: the tier that reaches ('{}')", score, want));
+                Check(c, Saw(Acore::StringFormat(" {}]", score)), "the tell names the score that read it");
+                CloseDialogue(p, false);
+            });
+        });
+        // reading a scene right (tools/tells_coldridge.py): the approach its tell pointed to, through to a peace, earns
+        // Inspiration - and the next failed roll is rolled again
+        add("dialogue.reading_a_scene_right_earns_inspiration", [=](Script& s)
+        {
+            WorldSetup(s, 10, 5.f, FIGHTER, 1);
+            Act(s, [](Ctx& c)
+            {
+                if (Skipped(c))
+                    return;
+                Player* p = Bot(c);
+                GetSheet(p).heroic = 0;
+                sMsgs.clear();
+                StartDialogue(p, Mob(c, 0));
+                AckTeleport(p);
+                Check(c, InDialogue(p), "the raiders' talk opens");
+                sDice.assign({ 20, 20 });
+                DialogueChoose(p, 3);                        // the burning board: what their fear of fire points to
+                DialogueChoose(p, 1);                        // "Fire works." - peace
+                Check(c, GetSheet(p).heroic == 1, "a peace through the right read: Inspiration");
+                Check(c, SpendHeroic(p, "attack") && GetSheet(p).heroic == 0, "spent on a failed roll");
+            });
+        });
+        // a scene talked to peace pays what its creatures carried (TalkSpoils): their purse here made certain
+        add("dialogue.talked_down_they_hand_over_their_purse", [=](Script& s)
+        {
+            WorldSetup(s, 10, 5.f, FIGHTER, 1);
+            Act(s, [](Ctx& c)
+            {
+                if (Skipped(c))
+                    return;
+                Player* p = Bot(c);
+                CreatureStats* st = const_cast<CreatureStats*>(GetStats(Mob(c, 0)->GetEntry()));
+                Check(c, st && st->coinMax > 0, "the raider has a purse");
+                if (!st)
+                    return;
+                float was = st->coinChance;
+                st->coinChance = 100.f;
+                uint32 before = p->GetMoney();
+                sMsgs.clear();
+                StartDialogue(p, Mob(c, 0));
+                AckTeleport(p);
+                sDice.assign({ 20, 20 });
+                DialogueChoose(p, 3);
+                DialogueChoose(p, 1);                        // peace
+                st->coinChance = was;
+                Check(c, Saw("For your trouble"), "they hand something over");
+                Check(c, p->GetMoney() >= before + st->coinMin, "at least the leader's purse");
+            });
+        });
+        add("dialogue.a_clash_that_fails_goes_to_the_worst", [=](Script& s)
+        {
+            WorldSetup(s, 11, 5.f, FIGHTER, 1);
+            Act(s, [](Ctx& c)
+            {
+                if (Skipped(c))
+                    return;
+                Player* p = Bot(c);
+                GetSheet(p).heroic = 0;
+                sMsgs.clear();
+                StartDialogue(p, Mob(c, 0));
+                AckTeleport(p);
+                Check(c, InDialogue(p), "the seers' talk opens");
+                sDice.assign({ 1, 1 });
+                DialogueChoose(p, 5);                        // "The loa sent me." - a lie, where lies are smelled at once
+                Check(c, Saw("don't like where this is going"), "it cost patience the moment it was picked");
+                Check(c, Saw("exactly the wrong thing"), "and failed at disadvantage: no second chance");
+                Check(c, Saw("dis one goes in de bowl"), "straight to the snap");
+                CloseDialogue(p, false);
+            });
+        });
+        // a failed check is one try for everyone: walking off and talking again (or a friend trying) doesn't bring it
+        // back, and the patience it cost is still spent - a scene written without a meter has one of 3
+        add("dialogue.a_failed_check_cant_be_tried_again", [=](Script& s)
+        {
+            WorldSetup(s, 4, 5.f, FIGHTER, 1);
+            Act(s, [](Ctx& c)
+            {
+                if (Skipped(c))
+                    return;
+                Player* p = Bot(c);
+                GetSheet(p).heroic = 0;
+                StartDialogue(p, Mob(c, 0));
+                AckTeleport(p);
+                Check(c, InDialogue(p), "the wolves' scene opens");
+                sMsgs.clear();
+                sDice.assign({ 1, 1 });
+                DialogueChoose(p, 2);                        // "Study the wound" (Perception): a natural 1
+                Check(c, Saw("FAILURE"), "the check fails");
+                Check(c, Saw("Patience drops"), "and costs patience (the default meter: 3 -> 2)");
+                CloseDialogue(p, false);
+                sMsgs.clear();
+                StartDialogue(p, Mob(c, 0));
+                AckTeleport(p);
+                Check(c, InDialogue(p), "talking again");
+                Check(c, !Saw("Study the wound"), "the failed check isn't offered again");
+                Check(c, Saw("DP^2^3"), "and the patience it cost is still spent");
+                CloseDialogue(p, false);
+            });
+        });
+        add("inspect.a_talkers_demeanour_is_their_tell", [=](Script& s)
+        {
+            WorldSetup(s, 1, 5.f, FIGHTER, 1);
+            Act(s, [](Ctx& c)
+            {
+                if (Skipped(c))
+                    return;
+                Player* p = Bot(c);
+                p->SetSelection(Mob(c, 0)->GetGUID());
+                sMsgs.clear();
+                Inspect(p);
+                Check(c, SawBy(p, "IL^Demeanour^"), "Inspect shows what your look at them reads");
+            });
+        });
+        // class features filled in: Fast Hands and Second-Story Work (Thief 3), Projected Ward (Abjuration 6),
+        // Countercharm (Bard 6)
+        add("class.thief_fast_hands_and_second_story_work", [=](Script& s)
+        {
+            AddBot(s, { ROGUE, 3, "Thief" });
+            Act(s, [](Ctx& c)
+            {
+                Player* p = Bot(c);
+                Check(c, CostFor(p, SPELL_ALCHEMISTS_FIRE, COST_ACTION) == COST_BONUS, "Fast Hands: a grenade is a Bonus Action");
+                float thief = JumpDistance(p);
+                std::string sub = GetSheet(p).subclass;
+                GetSheet(p).subclass = "";
+                float plain = JumpDistance(p);
+                GetSheet(p).subclass = sub;
+                CheckEq(c, double(thief - plain), double(std::max(0, Mod(GetSheet(p).abil[DEX]))),
+                    "Second-Story Work: a metre farther for each point of DEX");
+            });
+        });
+        add("class.abjurer_projected_ward_takes_a_friends_hit", [=](Script& s)
+        {
+            AddBot(s, { WIZ, 6, "Abjuration" });
+            AddMob(s, { 2.f, 0.f });
+            StartFight(s);
+            Act(s, [](Ctx& c)
+            {
+                Player* a = Bot(c);
+                Player* b = AddBotAt(c, FIGHTER, 1, a->GetPositionX() - 4.f, a->GetPositionY());
+                OnPlayerMoved(b, b->GetPosition());
+                Check(c, InCombat(b), "the friend is in the fight");
+                GetSheet(a).wardHp = 5;
+                uint32 before = b->GetHealth();
+                DamageCtx d;
+                d.attacker = Mob(c);
+                d.victim = b;
+                d.amount = 4;
+                d.type = DMG_SLASHING;
+                ApplyDamage(d);
+                CheckEq(c, double(b->GetHealth()), double(before), "4 damage, all taken by the ward 4 m away");
+                CheckEq(c, double(GetSheet(a).wardHp), 1.0, "the ward: 5 - 4");
+                Check(c, BotC(c)->reactionUsed, "the abjurer's reaction");
+            });
+        });
+        add("class.bard_countercharm_against_a_roar", [=](Script& s)
+        {
+            AddBot(s, { BARD, 6, "Lore" });
+            AddMob(s, tricked({ trick("roar", 15) }));
+            StartFight(s);
+            Act(s, [](Ctx& c)
+            {
+                Encounter* e = EncounterOf(Mob(c)->GetGUID());
+                sDice.assign({ 1, 19 });                           // with advantage: the 19
+                CreatureTrickAct(*e, Mob(c), Bot(c));
+                Check(c, !BotC(c)->afraid, "Countercharm: advantage on the WIS save - a 19, not frightened");
+            });
+        });
+        add("class.no_countercharm_without_a_bard", [=](Script& s)
+        {
+            AddBot(s, { FIGHTER, 1 });
+            AddMob(s, tricked({ trick("roar", 15) }));
+            StartFight(s);
+            Act(s, [](Ctx& c)
+            {
+                Encounter* e = EncounterOf(Mob(c)->GetGUID());
+                sDice.assign({ 1, 19 });                           // no advantage: the 1
+                CreatureTrickAct(*e, Mob(c), Bot(c));
+                Check(c, BotC(c)->afraid, "no bard: a 1, frightened");
+            });
+        });
+        add("tricks.pack_tactics_with_a_friend_beside_the_target", [=](Script& s)
+        {
+            AddBot(s, { FIGHTER, 1 });
+            AddMob(s, tricked({ trick("pack") }));
+            AddMob(s, { 0.f, 2.f, Stats(BEAST) });
+            StartFight(s);
+            Rig(s, { 10, 10 }, 1);
+            Act(s, [](Ctx& c)
+            {
+                sMsgs.clear();
+                PrepareCreatureAttack(Mob(c), Bot(c), false);
+                ApplyPendingAttack(Mob(c));
+                Check(c, Saw("Pack Tactics: advantage"), "a friend beside its target: advantage");
+            });
+        });
+        add("tricks.a_trip_on_a_hit_and_a_parry", [=](Script& s)
+        {
+            AddBot(s, wiz1);
+            Act(s, [](Ctx& c) { Equip(Bot(c), EQUIPMENT_SLOT_MAINHAND, 35); });
+            AddMob(s, tricked({ trick("trip", 30), trick("parry", 0, 5) }));
+            StartFight(s);
+            Rig(s, { 20, 20, 1, 1 }, 1);
+            Act(s, [](Ctx& c)
+            {
+                PrepareCreatureAttack(Mob(c), Bot(c), false);          // a natural 20: it hits
+                ApplyPendingAttack(Mob(c));
+                Check(c, BotC(c)->prone, "the trip: STR save (a 1) failed - prone");
+            });
+            Rig(s, { 12, 12 }, 4);
+            Cast(s, SPELL_ATTACK);
+            ExpectSaw(s, "parried");
+            ExpectDrop(s, 0, 0, "12 hits AC 10 - but not AC 15: parried");
+            Act(s, [](Ctx& c) { BotC(c)->actionUsed = false; });
+            Rig(s, { 12, 12 }, 4);
+            Cast(s, SPELL_ATTACK);
+            ExpectDrop(s, 3, 0, "its reaction is spent: the second blow lands (1d6 4, STR -1)");
+        });
+        add("tricks.regeneration_stops_for_fire_and_undead_fortitude", [=](Script& s)
+        {
+            AddBot(s, { FIGHTER, 1 });
+            AddMob(s, tricked({ trick("regen", 0, 5) }));
+            AddMob(s, { 0.f, 3.f, Stats(BEAST, 10, 10) });
+            StartFight(s);
+            Act(s, [](Ctx& c)
+            {
+                Creature* m = Mob(c);
+                Encounter* e = EncounterOf(m->GetGUID());
+                Combatant* mc = CombatantOf(m->GetGUID());
+                auto hurt = [&](Unit* v, int n, DmgType t) { DamageCtx d; d.attacker = Bot(c); d.victim = v; d.amount = n; d.type = t; ApplyDamage(d); };
+                hurt(m, 20, DMG_SLASHING);
+                TrickTurnStart(*e, *mc, m);
+                CheckEq(c, double(m->GetHealth()), 285.0, "300 - 20 + 5: it regenerates");
+                hurt(m, 10, DMG_FIRE);
+                TrickTurnStart(*e, *mc, m);
+                CheckEq(c, double(m->GetHealth()), 275.0, "burned: no regeneration this turn");
+                TrickTurnStart(*e, *mc, m);
+                CheckEq(c, double(m->GetHealth()), 280.0, "and back the turn after");
+            });
+            Act(s, [](Ctx& c)
+            {
+                // a second creature with Undead Fortitude: 10 damage on 10 hit points - CON save DC 15, a 20: up at 1
+                CreatureStats st = Stats(HUMANOID, 10, 10);
+                st.entry = Mob(c, 1)->GetEntry();
+                CreatureTrick t;
+                t.kind = "fortitude";
+                st.tricks = { t };
+                SetTestStats(st);
+                sDice.assign({ 20 });
+                DamageCtx d;
+                d.attacker = Bot(c);
+                d.victim = Mob(c, 1);
+                d.amount = 10;
+                d.type = DMG_SLASHING;
+                ApplyDamage(d);
+                Check(c, Mob(c, 1)->IsAlive() && Mob(c, 1)->GetHealth() == 1, "Undead Fortitude: still up, at 1");
+                d.type = DMG_RADIANT;
+                d.amount = 5;
+                ApplyDamage(d);
+                Check(c, !Mob(c, 1)->IsAlive(), "radiant: no second chance");
+            });
+        });
+        add("tricks.a_roar_frightens_and_a_breath_burns_once_until_it_recharges", [=](Script& s)
+        {
+            AddBot(s, { FIGHTER, 1 });
+            AddMob(s, tricked({ trick("roar", 30) }));
+            AddMob(s, { 0.f, 3.f, Stats(BEAST, 10, 300) });
+            StartFight(s);
+            Act(s, [](Ctx& c)
+            {
+                Encounter* e = EncounterOf(Mob(c)->GetGUID());
+                sDice.assign({ 1 });
+                Check(c, CreatureTrickAct(*e, Mob(c), Bot(c)) && BotC(c)->afraid, "the roar: WIS save (a 1) failed - frightened");
+                BotC(c)->afraid = false;
+                Check(c, !CreatureTrickAct(*e, Mob(c), Bot(c)), "once a fight");
+                // the second creature breathes: 2d6 (3 + 3) fire, DEX save (a 1) failed
+                CreatureStats st = Stats(HUMANOID, 10, 300);
+                st.entry = Mob(c, 1)->GetEntry();
+                CreatureTrick b;
+                b.kind = "breath";
+                b.dice = Dice::Parse("2d6");
+                b.type = DMG_FIRE;
+                b.dc = 30;
+                b.radius = 3.f;
+                st.tricks = { b };
+                SetTestStats(st);
+                Remember(c);
+                sDice.assign({ 1 });
+                sFallback = 3;
+                Check(c, CreatureTrickAct(*e, Mob(c, 1), Bot(c)), "it breathes");
+                CheckEq(c, double(c.v["bothp"]) - double(Bot(c)->GetHealth()), 6.0, "2d6 = 6 fire, the save failed");
+                Check(c, !CreatureTrickAct(*e, Mob(c, 1), Bot(c)), "spent until it recharges");
+                sDice.assign({ 6 });
+                TrickTurnStart(*e, *CombatantOf(Mob(c, 1)->GetGUID()), Mob(c, 1));
+                Check(c, Saw("is ready again"), "a 6 at the start of its turn: recharged");
+            });
+        });
+        add("tricks.a_web_a_shove_sand_and_a_potion", [=](Script& s)
+        {
+            AddBot(s, { FIGHTER, 1 });
+            AddMob(s, tricked({ trick("web", 30) }));
+            AddMob(s, { 0.f, 2.f, Stats(BEAST, 10, 300) });
+            StartFight(s);
+            Act(s, [](Ctx& c)
+            {
+                Encounter* e = EncounterOf(Mob(c)->GetGUID());
+                sDice.assign({ 1, 1 });                              // the 70% chance, then the DEX save
+                Check(c, CreatureTrickAct(*e, Mob(c), Bot(c)) && BotC(c)->restrained, "the web: restrained");
+                BotC(c)->restrained = false;
+                BotC(c)->restrainedBy.Clear();
+                CreatureStats st = Stats(HUMANOID, 10, 300);
+                st.entry = Mob(c, 1)->GetEntry();
+                st.tricks = { CreatureTrick{ "shove", 30 }, CreatureTrick{ "sand", 30 }, CreatureTrick{ "potion" } };
+                st.tricks[2].dice = Dice::Parse("2d4+2");
+                SetTestStats(st);
+                sDice.assign({ 1, 1 });                              // sand: the coin, then the CON save
+                Check(c, CreatureTrickAct(*e, Mob(c, 1), Bot(c)) && BotC(c)->blinded, "sand in the eyes: blinded");
+                sDice.assign({ 1, 1 });                              // shove: the chance, then the STR save
+                Check(c, CreatureTrickAct(*e, Mob(c, 1), Bot(c)) && BotC(c)->prone, "the shove: prone");
+                Mob(c, 1)->SetHealth(100);
+                sDice.assign({ 2, 2 });
+                TrickBonus(*e, Mob(c, 1));
+                CheckEq(c, double(Mob(c, 1)->GetHealth()), 106.0, "under half: a potion, 2d4+2 = 6");
+                TrickBonus(*e, Mob(c, 1));
+                CheckEq(c, double(Mob(c, 1)->GetHealth()), 106.0, "once a fight");
+            });
+        });
         add("throw.a_rock_hits_lands_at_its_feet_and_is_picked_up", [=](Script& s)
         {
             AddBot(s, { FIGHTER, 1 });
@@ -10720,11 +11515,43 @@ namespace
                 Player* p = Bot(c);
                 p->SetSelection(Mob(c, 1)->GetGUID());
                 ThrowFromBag(p, "5741");
-                Check(c, p->GetItemCount(5741) == 3 && !BotC(c)->actionUsed && SawBy(p, "Too far"),
+                Check(c, p->GetItemCount(5741) == 3 && !BotC(c)->actionUsed && SawBy(p, "Out of range"),
                     "25 m: past a rock's 18 m - refused, nothing spent");
                 p->SetSelection(Mob(c)->GetGUID());
                 ThrowFromBag(p, "5741");
                 Check(c, p->GetItemCount(5741) == 2 && Saw("long range: disadvantage"), "12 m: past its 6 m, at disadvantage");
+            });
+        });
+        add("throw.out_of_range_outside_a_fight_starts_nothing", [=](Script& s)
+        {
+            // a throw that couldn't reach does nothing - out of a fight, it doesn't start one (a rock, the main-hand
+            // weapon, a grenade)
+            AddBot(s, { FIGHTER, 1 });
+            Act(s, [](Ctx& c)
+            {
+                Player* p = Bot(c);
+                Equip(p, EQUIPMENT_SLOT_MAINHAND, 2139);
+                p->DestroyItemCount(5741, 99, true);
+                p->AddItem(5741, 1);
+                p->DestroyItemCount(16005, 99, true);
+                p->AddItem(16005, 1);
+            });
+            AddMob(s, { 30.f, 0.f });
+            Act(s, [](Ctx& c)
+            {
+                Player* p = Bot(c);
+                Mob(c)->SetFaction(14);
+                p->SetSelection(Mob(c)->GetGUID());
+                ThrowFromBag(p, "5741");
+                Check(c, SawBy(p, "Out of range"), "the rock: out of range, it says so");
+                ThrowFromBag(p, "main");
+                ThrowFromBag(p, "16005");
+            });
+            s.Wait(1500);
+            Expect(s, "no fight started, nothing spent", [](Ctx& c)
+            {
+                Player* p = Bot(c);
+                return !InCombat(p) && !InCombat(Mob(c)) && p->GetItemCount(5741) == 1 && p->GetItemCount(16005) == 1;
             });
         });
         add("throw.a_bottle_breaks_and_a_net_restrains", [=](Script& s)
@@ -10995,6 +11822,7 @@ namespace
                 c.v["bhp"] = float(b->GetHealth());
                 Prep(b, 439);
                 ClearMsgs();
+                sDice.assign({ 12 });                        // the catch: 12 + DEX vs 10
                 c.v["cast"] = float(b->CastSpell(b, 439, false));    // a Potion of Healing
             });
             s.Wait(1000);
@@ -11002,7 +11830,28 @@ namespace
             {
                 return !IsDowned(Bot(c)) && Bot(c)->GetHealth() >= 4 && Bot(c)->GetHealth() <= 10;
             });
-            ExpectSaw(s, "You throw a healing potion to Jigfighter");
+            ExpectSaw(s, "throws a healing potion to");
+            ExpectSaw(s, "caught");
+        });
+        // a thrown potion has to be caught: a Dexterity roll against 10; a miss smashes it and it's gone
+        add("down.a_thrown_potion_can_miss", [=](Script& s)
+        {
+            downSetup(s);
+            win(s);
+            Act(s, [](Ctx& c)
+            {
+                Player* a = Bot(c);
+                Player* b = Bot(c, 1);
+                b->SetSelection(a->GetGUID());
+                Prep(b, 439);
+                c.v["potions"] = float(b->GetItemCount(118));
+                ClearMsgs();
+                sDice.assign({ 1 });                         // a 1 always misses
+                c.v["cast"] = float(b->CastSpell(b, 439, false));
+            });
+            s.Wait(1000);
+            Expect(s, "missed: the fighter is still down", [](Ctx& c) { return IsDowned(Bot(c)); });
+            ExpectSaw(s, "smashes at their feet");
         });
         add("marrow.a_friend_pays_to_raise_the_dead", [=](Script& s)
         {
@@ -11171,7 +12020,9 @@ namespace
                     if (idx >= 0)
                         DialogueChoose(a, uint32(idx));
                 };
+                sDice.assign({ 20, 20 });                    // (looking is a check now: the tells)
                 choose("Look around the cave");
+                sDice.clear();
                 choose("Hm.");
                 sDice.assign({ 20 });                        // the ledge comes down (Athletics: a natural 20)
                 choose("Bring the ice ledge down");

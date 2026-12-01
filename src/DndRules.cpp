@@ -216,7 +216,7 @@ namespace Dnd
         std::string picks = f[16].Get<std::string>();
         for (std::string_view v : Acore::Tokenize(picks, ',', false))
             if (!v.empty())
-                s.picks.emplace_back(v);
+                s.picks.emplace_back(v == "inv:Repelling Blast" ? "inv:Searing Blast" : std::string(v));   // (it was a push)
         s.wardHp = f[17].Get<int32>();
         s.wardMade = f[18].Get<bool>();
         std::string res = f[19].Get<std::string>();
@@ -228,6 +228,7 @@ namespace Dnd
             &s.inspirationUsed, &s.wildShapeUsed, &s.naturalRecoveryUsed, &s.channelUsed, &s.wrathUsed };
         for (std::size_t k = 0; k < 13; ++k)
             *more[k] = rv.size() > 3 + k ? std::atoi(std::string(rv[3 + k]).c_str()) : 0;
+        s.heroic = rv.size() > 16 ? std::atoi(std::string(rv[16]).c_str()) : 0;
         if (s.cls != cls)
         {
             // the class under them changed (the Priest slot was the sorcerer's): what belonged to the old class goes, and they
@@ -258,12 +259,42 @@ namespace Dnd
             picks += (picks.empty() ? "" : ",") + k;
         CharacterDatabase.Execute("REPLACE INTO dnd_character (guid, class, str, dex, con, intel, wis, cha, slots_used, temp_hp, "
             "short_rests_used, arcane_recovery_used, background, skills, created, build, subclass, picks, ward_hp, ward_made, res) VALUES "
-            "({}, {}, {}, {}, {}, {}, {}, {}, '{}', {}, {}, {}, '{}', '{}', {}, '{}', '{}', '{}', {}, {}, '{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}')",
+            "({}, {}, {}, {}, {}, {}, {}, {}, '{}', {}, {}, {}, '{}', '{}', {}, '{}', '{}', '{}', {}, {}, '{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}')",
             p->GetGUID().GetCounter(), s.cls, s.abil[STR], s.abil[DEX], s.abil[CON], s.abil[INT], s.abil[WIS], s.abil[CHA], used,
-            s.tempHp, s.shortRestsUsed, s.arcaneRecoveryUsed ? 1 : 0, s.background, skills, s.created ? 1 : 0, s.build,
+            OwnTempHp(p), s.shortRestsUsed, s.arcaneRecoveryUsed ? 1 : 0, s.background, skills, s.created ? 1 : 0, s.build,
             s.subclass, picks, s.wardHp, s.wardMade ? 1 : 0, s.secondWindUsed, s.actionSurgeUsed, s.supUsed, s.rageUsed, s.kiUsed,
             s.spUsed, s.tidesUsed, s.wholenessUsed, s.patronUsed, s.patron6Used, s.agathys, s.inspirationUsed, s.wildShapeUsed,
-            s.naturalRecoveryUsed, s.channelUsed, s.wrathUsed);
+            s.naturalRecoveryUsed, s.channelUsed, s.wrathUsed, s.heroic);
+    }
+
+    void GrantHeroic(Player* p, std::string const& why)
+    {
+        Sheet& s = GetSheet(p);
+        if (s.heroic)
+        {
+            Log(p, "|cffffe080You read them right (" + why + ") - you already hold Inspiration.|r");
+            return;
+        }
+        s.heroic = 1;
+        SaveSheet(p);
+        PushSheet(p);
+        Log(p, "|cffffe080Inspiration!|r You read them right (" + why + "). The next attack, save or check of yours that "
+            "fails is rolled again.");
+        Send(p, "V^INSPIRED");
+    }
+
+    bool SpendHeroic(Player* p, std::string const& what)
+    {
+        if (!p)
+            return false;
+        Sheet& s = GetSheet(p);
+        if (!s.heroic)
+            return false;
+        s.heroic = 0;
+        SaveSheet(p);
+        PushSheet(p);
+        Log(p, "|cffffe080Inspiration:|r the " + what + " failed - rolled again.");
+        return true;
     }
 
     void ForgetSheet(ObjectGuid guid) { sSheets.erase(guid); }
@@ -351,6 +382,8 @@ namespace Dnd
             d *= 3.f;
         if (HasFeat(p, "Athlete"))
             d *= 1.5f;                       // Athlete: jump distance +50%
+        if (IsSubclass(p, "Thief") && Level(p) >= 3)
+            d += float(std::max(0, Mod(GetSheet(p).abil[DEX])));   // Second-Story Work: a metre more for each point of DEX
         d *= WeatherJump(p);                 // a gale at your back
         if (Combatant* c = CombatantOf(p->GetGUID()))
             if (c->stepJump)
@@ -496,7 +529,7 @@ namespace Dnd
         sStats.clear();
         if (QueryResult r = WorldDatabase.Query("SELECT entry, ac, hp, speed, str, dex, con, intel, wis, cha, "
             "melee_name, melee_bonus, melee_dice, melee_type, ranged_name, ranged_bonus, ranged_dice, ranged_type, ranged_range, "
-            "xp, resist, immune, vuln, venom, spells, carries, drops FROM dnd_creature"))
+            "xp, resist, immune, vuln, venom, spells, carries, drops, tricks FROM dnd_creature"))
         {
             do
             {
@@ -586,6 +619,41 @@ namespace Dnd
                         range(part[2], d.minCount, d.maxCount);
                     if (!d.items.empty() && d.maxCount >= d.minCount && d.minCount > 0)
                         s.drops.push_back(d);
+                }
+                // "pack,trip:12,breath:3d6:Fire:12:3": its tricks (tools/tricks.py)
+                std::string trickList = f[27].Get<std::string>();
+                for (std::string_view v : Acore::Tokenize(trickList, ',', false))
+                {
+                    std::vector<std::string> part;
+                    for (std::string_view w : Acore::Tokenize(v, ':', true))
+                        part.emplace_back(w);
+                    if (part.empty() || !IsTrickKind(part[0]))
+                    {
+                        LOG_ERROR("module", "mod-dnd: creature {} has an unknown trick '{}'", s.entry, std::string(v));
+                        continue;
+                    }
+                    CreatureTrick t;
+                    t.kind = part[0];
+                    auto num = [&](std::size_t i) { return i < part.size() ? std::atoi(part[i].c_str()) : 0; };
+                    if (t.kind == "parry" || t.kind == "regen")
+                        t.n = num(1);
+                    else if (t.kind == "potion")
+                        t.dice = Dice::Parse(part.size() > 1 ? part[1] : "2d4+2");
+                    else if (t.kind == "pounce")
+                    {
+                        t.dc = num(1);
+                        t.dice = Dice::Parse(part.size() > 2 ? part[2] : "1d6");
+                    }
+                    else if (t.kind == "breath")
+                    {
+                        t.dice = Dice::Parse(part.size() > 1 ? part[1] : "2d6");
+                        t.type = ParseDmgType(part.size() > 2 ? part[2] : "Fire");
+                        t.dc = num(3);
+                        t.radius = part.size() > 4 ? float(std::atof(part[4].c_str())) : 3.f;
+                    }
+                    else
+                        t.dc = num(1);
+                    s.tricks.push_back(t);
                 }
                 sStats[s.entry] = s;
             } while (r->NextRow());
@@ -1138,6 +1206,23 @@ namespace Dnd
                 note += Acore::StringFormat(" ({} absorbed by the Arcane Ward)", amount - left);
                 amount = left;
             }
+            // Projected Ward (an abjurer of level 6, within 9 m, their reaction): their Arcane Ward takes the blow
+            if (amount > 0)
+                if (Encounter* pe = EncounterOf(p->GetGUID()))
+                    for (Combatant& wc : pe->order)
+                    {
+                        if (!wc.player || wc.gone || !wc.alive || wc.downed || wc.reactionUsed || wc.guid == p->GetGUID())
+                            continue;
+                        Player* ab = ObjectAccessor::FindPlayer(wc.guid);
+                        if (!ab || !IsSubclass(ab, "Abjuration") || Level(ab) < 6 || GetSheet(ab).wardHp <= 0 ||
+                            ab->GetExactDist(p) > 9.f)
+                            continue;
+                        int left = AbsorbWithWard(ab, amount);
+                        wc.reactionUsed = true;
+                        note += Acore::StringFormat(" ({} absorbed by {}'s Projected Ward)", amount - left, ab->GetName());
+                        amount = left;
+                        break;
+                    }
             if (s.tempHp > 0 && amount > 0)
             {
                 absorbed = std::min(s.tempHp, amount);
@@ -1150,6 +1235,18 @@ namespace Dnd
                 EndWildShape(p, " - the beast falls, and the rest of the blow is yours");
         }
 
+        // a creature's tricks: fire or acid stops a troll's regeneration; Undead Fortitude keeps a zombie up
+        if (Creature* tc = d.victim->ToCreature(); tc && amount > 0)
+        {
+            if (d.type == DMG_FIRE || d.type == DMG_ACID)
+                if (Combatant* rc = CombatantOf(tc->GetGUID()))
+                    rc->regenBlocked = true;
+            if (amount >= int(tc->GetHealth()) && TrickFortitude(tc, amount, d.type, d.crit))
+            {
+                amount = int(tc->GetHealth()) - 1;
+                note += " (Undead Fortitude: it stays up, at 1 hit point)";
+            }
+        }
         if (amount > 0 && amount >= int(d.victim->GetHealth()) && !IsDowned(d.victim))
             if (Combatant* dw = CombatantOf(d.victim->GetGUID()); dw && dw->deathWard)
             {
@@ -1475,6 +1572,7 @@ namespace Dnd
             add("Tides of Chaos", 1 - s.tidesUsed, 1);
         if (IsSubclass(p, "Open Hand") && lvl >= 6)
             add("Wholeness of Body", 1 - s.wholenessUsed, 1);
+        add("Inspiration", s.heroic, s.heroic);         // (a scene read right: shown while held)
         add("Bardic Inspiration", InspirationMax(p) - s.inspirationUsed, InspirationMax(p));
         add("Channel Divinity", ChannelMax(p) - s.channelUsed, ChannelMax(p));
         add("Wrath of the Storm", WrathMax(p) - s.wrathUsed, WrathMax(p));
@@ -1487,11 +1585,24 @@ namespace Dnd
                 add(IsSubclass(p, "Fiend") ? "Dark One's Own Luck" : (IsSubclass(p, "Archfey") ? "Misty Escape" : "Entropic Ward"),
                     1 - s.patron6Used, 1);
         }
+        // Wild Shape shows on the druid as a buff, its count the beast's hit points left (everyone sees it on their frames)
+        if (WildShapeOf(p))
+        {
+            Aura* a = p->GetAura(STATUS_WILD_SHAPE);
+            if (!a)
+                a = p->AddAura(STATUS_WILD_SHAPE, p);
+            if (a)
+                a->SetStackAmount(uint8(std::clamp(s.tempHp, 1, 255)));
+        }
+        else
+            p->RemoveAurasDueToSpell(STATUS_WILD_SHAPE);
         Send(p, Acore::StringFormat("S^{}^{}^{}^{}^{}^{}^{}^{}^{}^{}^{}^{}^{}^{}^{}^{}^{}{}", lvl, ClassName(p), AbilityScore(p, STR),
             AbilityScore(p, DEX), AbilityScore(p, CON), AbilityScore(p, INT), AbilityScore(p, WIS), AbilityScore(p, CHA), ArmorClass(p), p->GetHealth(), p->GetMaxHealth(), s.tempHp, Prof(lvl),
             SpellSaveDC(p), SpellAttackBonus(p), Speed(p), 2 - s.shortRestsUsed, slots) +
             Acore::StringFormat("^{}^{}^{}^{}", s.wardHp, s.subclass, [&] { std::string r; for (auto const& k : s.picks)
-                r += (r.empty() ? "" : ",") + k; return r; }(), res));
+                r += (r.empty() ? "" : ",") + k; return r; }(), res) +
+            // Wild Shape: the beast and its whole pool (its hit points left are the temporary ones): the HUD shows the beast
+            [&] { BeastForm const* f = WildShapeOf(p); return f ? Acore::StringFormat("^{}:{}", f->name, f->hp) : std::string("^"); }());
         SendSaves(p);
     }
 
@@ -1588,9 +1699,37 @@ namespace Dnd
     {
         Unit* u = p->GetSelectedUnit();
         Creature* c = u ? u->ToCreature() : nullptr;
-        if (!c || !GetStats(c->GetEntry()))
+        if (!c)
         {
             Error(p, "Target a creature to inspect it.");
+            return;
+        }
+        if (!GetStats(c->GetEntry()))
+        {
+            // someone with no stat block: not a foe - who they are, and what they're there for
+            auto clean = [](std::string t)
+            {
+                for (char& ch : t)
+                    if (ch == '^')
+                        ch = ' ';
+                return t;
+            };
+            CreatureTemplate const* ct = c->GetCreatureTemplate();
+            Send(p, Acore::StringFormat("IH^{}^{}^-1^^", clean(c->GetName()), KindName(c->GetCreatureType())));
+            if (ct && !ct->SubName.empty())
+                Send(p, "IL^Who^" + clean(ct->SubName));
+            std::string what;
+            if (IsTownsfolk(c))
+                what = "Someone to talk to - right-click them.";
+            else if (c->IsVendor())
+                what = "A merchant.";
+            else if (c->IsHostileTo(p))
+                what = "Hostile - but not part of any fight you could have here.";
+            else
+                what = "Going about their business.";
+            Send(p, "IL^Here^" + what);
+            Send(p, "IL^Fighting^Not someone you fight: no stat block to read.");
+            Send(p, "IE");
             return;
         }
         if (!c->IsAlive())
@@ -1624,6 +1763,11 @@ namespace Dnd
         uint32 hp = c->GetHealth(), max = std::max<uint32>(1, c->GetMaxHealth());
         float pct = 100.f * hp / max;
         line("Looks", pct >= 99.f ? "unhurt" : pct > 50.f ? "hurt" : pct > 20.f ? "bloodied" : "barely standing");
+        // someone you might talk to: what your look at them shows (the scene's tell, as a talk with them would open)
+        if (EncounterDef const* ed = GetEncounterDefBySpawn(c->GetSpawnId()); ed && ed->dialogueNode)
+            if (std::string d = TellFor(p, ed->id); !d.empty())
+                for (std::size_t at = 0; at < d.size(); at += 200)
+                    line(at ? "" : "Demeanour", d.substr(at, 200));
         auto numbers = [](Attack const& a) { return Acore::StringFormat(" {:+d}, {} {}", a.bonus, a.dice.Str(), DmgTypeNames[a.type]); };
         if (tier >= 1)
         {
@@ -1654,6 +1798,8 @@ namespace Dnd
                 return out;
             };
             line("Resists", st.resist ? types(st.resist) + " (half damage)" : "nothing");
+            if (std::string tricks = TrickNames(c); !tricks.empty())
+                line("Tricks", tricks);
             if (st.immune)
                 line("Immune", types(st.immune));
             if (st.vuln)

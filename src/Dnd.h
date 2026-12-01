@@ -27,6 +27,7 @@ class Unit;
 class SpellInfo;
 class WorldObject;
 class Map;
+struct MovementInfo;
 
 namespace Dnd
 {
@@ -303,6 +304,7 @@ namespace Dnd
         int inspirationUsed = 0, wildShapeUsed = 0, naturalRecoveryUsed = 0;
         // the cleric's Channel Divinity (short rest) and the Tempest's Wrath of the Storm (long rest)
         int channelUsed = 0, wrathUsed = 0;
+        int heroic = 0;                      // Inspiration held (a scene read right): one failed roll rolled again
         bool loaded = false;
     };
 
@@ -356,6 +358,16 @@ namespace Dnd
         uint32 minCount = 1, maxCount = 1;
     };
 
+    // a creature's trick (tools/tricks.py; DndSpells.cpp): "kind[:a[:b[:c[:d]]]]"
+    struct CreatureTrick
+    {
+        std::string kind;
+        int dc = 0, n = 0;
+        Dice dice;
+        DmgType type = DMG_FIRE;
+        float radius = 3.f;
+    };
+
     struct CreatureStats
     {
         uint32 entry = 0;
@@ -368,6 +380,7 @@ namespace Dnd
         int venomDc = 0;                     // melee hits: CON save or take 'venom' poison damage and be Poisoned (half on a save)
         Dice venom;
         std::vector<CreatureSpell> spells;   // what it casts (tools/casters.py): DC and attack from its best mental ability
+        std::vector<CreatureTrick> tricks;   // its traits and special actions (tools/tricks.py)
         std::vector<std::pair<uint32, uint8>> carries;   // items it may have on it, with the chance (tools/carried.py)
         std::vector<CreatureDrop> drops;     // what it leaves on its body to loot (tools/loot.py)
         float coinChance = 0.f;              // and coin: at this chance, coinMin - coinMax copper
@@ -633,6 +646,9 @@ namespace Dnd
         uint8 legendary = 0, legendaryMax = 0;   // (a lone creature against a party) legendary actions left / a round
         uint8 castBonus = 0;                 // (a creature) extra uses of each of its spells, for a bigger party
         bool lairHeld = false;               // held by a lair action's grip until the next round's top
+        uint32 trickSpent = 0;               // (a creature) its tricks used this fight / not yet recharged (a bit each)
+        float movedThisTurn = 0.f;           // (a creature) how far it ran this turn (Pounce)
+        bool regenBlocked = false;           // (a creature) fire or acid since its last turn: no Regeneration
         // the third batch of spells
         ObjectGuid sliverBy;                 // Mind Sliver: -1d4 on its next save (gone at the caster's next turn)
         bool bladeWard = false;              // Blade Ward: bludgeoning, piercing and slashing halved until its next turn
@@ -799,6 +815,7 @@ namespace Dnd
 
     // action economy helpers
     bool CanPay(Unit* u, Cost cost, std::string& why);
+    Cost CostFor(Player* p, uint32 id, Cost base);   // DndSpells.cpp: what an action costs this character
     void Pay(Unit* u, Cost cost);
     void SetRooted(Player* p, bool rooted);
 
@@ -828,6 +845,19 @@ namespace Dnd
     // magic item effects (DndRules.cpp; world dnd_item_effect, from MAGIC in tools/make_treats_sql.py), summed over what
     // a player has equipped
     void LoadItemEffects();
+    // Inspiration (a scene read right, DndDialogue.cpp): held until a d20 of yours fails - an attack, a save, a check -
+    // and that roll is rolled again (DndRules.cpp)
+    void GrantHeroic(Player* p, std::string const& why);
+    bool SpendHeroic(Player* p, std::string const& what);
+    std::string TellFor(Player* p, uint32 encounterId);   // a scene's tell as this player reads it ("": none)
+    // creature tricks (DndSpells.cpp; tools/tricks.py)
+    bool IsTrickKind(std::string const& kind);
+    CreatureTrick const* TrickOf(Unit* u, char const* kind);
+    std::string TrickNames(Creature* c);
+    void TrickTurnStart(Encounter& e, Combatant& c, Unit* u);
+    void TrickBonus(Encounter& e, Creature* cr);
+    bool CreatureTrickAct(Encounter& e, Creature* cr, Unit* target);
+    bool TrickFortitude(Creature* c, int amount, DmgType type, bool crit);
     // throwing what you carry (DndSpells.cpp): the throw bar's list (TL^...), a throw ("main" or an item entry), a glint
     // picked up
     void LoadThrowables();
@@ -886,6 +916,7 @@ namespace Dnd
     BeastForm const* GetBeastForm(uint32 spell);
     BeastForm const* WildShapeOf(Player* p); // the form they are in (nullptr: themselves)
     int WildShapeMax(Player* p);
+    int OwnTempHp(Player* p);                   // their own temporary HP (in Wild Shape, not the beast's pool)
     void StartWildShape(Player* p, uint32 spell);
     void EndWildShape(Player* p, std::string const& why);
     void MoonbeamBurn(Player* owner, Unit* u);
@@ -896,6 +927,12 @@ namespace Dnd
     bool IsConcentrationSpell(uint32 id);
     void ApplyPreBuffs(Combatant& c);           // buffs cast before a fight, handed to its Combatant (DndSpells.cpp)
     void ForgetPreBuffs(ObjectGuid g);
+    void CarryBuffs(Encounter& e);              // a fight over: buffs go on, a fight fewer (DndSpells.cpp)
+    void ForgetBuffs(Player* p);                // a long rest ends them
+    int FallDice(float drop);                   // 1d6 a 9 m fallen, 20 at most (DndSpells.cpp)
+    void FallDamage(Unit* u, float drop, Unit* by);
+    void PlayerFallMove(Player* p, MovementInfo const& info, uint32 opcode);
+    void ForgetTalkMemory();                    // failed talk checks and patience kept between talks (DndDialogue.cpp)
     bool ConcentrationLive(Encounter const& e, Combatant const& caster);   // still holding someone (Hex: always)
     void EndConcentration(Unit* caster, std::string const& why);
     void ConcentrationCheck(Unit* u, int damage, Unit* attacker);       // a player's or a casting creature's
@@ -1023,7 +1060,17 @@ namespace Dnd
     int PactSlots(Player* p);
     bool HasInvocation(Player* p, char const* name);
     bool HasPact(Player* p, char const* name);
-    int CastLevel(Player* p, int spellLevel);            // the level a spell goes off at (a warlock's: the pact level)
+    int CastLevel(Player* p, uint32 spellId, int spellLevel);    // the level a spell goes off at: the slot it was cast with
+    void NoteCastLevel(Player* p, uint32 spellId, int level);
+    // upcasting: "the next cast of this spell takes a slot of this level" (picked on the action bar, DnDUpcast.lua)
+    void ArmUpcast(Player* p, uint32 spellId, int level);
+    void SpendUpcast(Player* p, uint32 spellId);
+    // mounts (DndSpells.cpp): everyone rides their people's beast between fights, nobody in one
+    uint32 MountSpellOf(Player* p);
+    void GiveOrMail(Player* p, uint32 item, uint32 count);
+    uint32 MailEveryone(uint32 item, uint32 count, uint32 senderEntry);   // a delivery to every character (DndStory.cpp)   // into the bags, what doesn't fit by post (DndStory.cpp)
+    void DismountPlayer(Player* p);
+    bool CanMount(Player* p, std::string& why);
     int SlotToSpend(Player* p, uint32 spellId, int spellLevel);   // 0: free (invocations, a moving Hex)
     void AfterDamage(DamageCtx const& d, int amount, int absorbed);   // DndSpells.cpp: Agathys, Rebuke, patrons
 
@@ -1072,6 +1119,7 @@ namespace Dnd
         STATUS_HASTED, STATUS_SLOWED, STATUS_SANCTUARY, STATUS_MIRROR_IMAGE, STATUS_ENFEEBLED, STATUS_LAUGHING, STATUS_BLADE_WARD,
         STATUS_BANISHED, STATUS_INVISIBLE, STATUS_STONESKIN, STATUS_DEATH_WARD, STATUS_FIRE_SHIELD,
         STATUS_LAST = STATUS_FIRE_SHIELD,
+        STATUS_WILD_SHAPE = 201532,          // a druid in Wild Shape: the stack count is the beast's hit points left
         STATUS_MARKER = 201550,              // the hover preview's arrow over whoever an area spell would catch
         GROUND_CLOUD_OF_DAGGERS = 201601, GROUND_MOONBEAM, GROUND_STINKING_CLOUD, GROUND_HUNGER_OF_HADAR, GROUND_SLEET_STORM,
         GROUND_BONFIRE, GROUND_FLAMING_SPHERE, GROUND_BLACK_TENTACLES,

@@ -187,11 +187,9 @@ namespace Dnd
             if (r.item)
             {
                 ItemTemplate const* t = sObjectMgr->GetItemTemplate(r.item);
-                if (p->AddItem(r.item, r.count))
-                    Log(p, Acore::StringFormat("|cffffd100You take {}{} from {}.|r", r.count > 1 ? std::to_string(r.count) + " x " : "",
-                        t ? t->Name1 : "something", def.name));
-                else
-                    Log(p, Acore::StringFormat("|cffff8040Your bags are full: {} stays behind.|r", t ? t->Name1 : "a reward"));
+                Log(p, Acore::StringFormat("|cffffd100You take {}{} from {}.|r", r.count > 1 ? std::to_string(r.count) + " x " : "",
+                    t ? t->Name1 : "something", def.name));
+                GiveOrMail(p, r.item, r.count);
             }
             if (r.title)
                 if (CharTitlesEntry const* title = sCharTitlesStore.LookupEntry(r.title))
