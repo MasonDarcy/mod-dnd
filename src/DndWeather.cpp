@@ -83,7 +83,7 @@ namespace Dnd
         };
         std::vector<Climate> const& Climates() { return IsRazorman() ? sRazormanClimates : sClimates; }
 
-        struct ZoneWeather { WeatherKind kind = WEATHER_CLEAR; uint32 untilMs = 0; bool forced = false; };
+        struct ZoneWeather { WeatherKind kind = WEATHER_CLEAR; uint32 untilMs = 0; bool forced = false; bool passing = false; };
         std::map<std::pair<uint32, uint32>, ZoneWeather> sNow;
         std::unordered_map<ObjectGuid, uint32> sAuraTimer;
 
@@ -161,6 +161,22 @@ namespace Dnd
         Apply(mapId, zone, kind);
     }
 
+    // Call Lightning calls the rain: under an open sky that's clear, foggy or windy, a drizzle sets in for three minutes
+    // (Damp - and the next bolt stings the more for it). Snow stays snow, and rain already falling is left as it is.
+    bool BoltRain(Unit* u)
+    {
+        if (!u || !u->IsInWorld() || !u->IsOutdoors())
+            return false;
+        ZoneWeather& z = sNow[{ u->GetMapId(), u->GetZoneId() }];
+        if (z.kind != WEATHER_CLEAR && z.kind != WEATHER_FOG && z.kind != WEATHER_GALE && z.kind != WEATHER_DRIZZLE)
+            return false;
+        z.forced = false;
+        z.passing = true;
+        z.untilMs = Now() + 3 * MINUTE * IN_MILLISECONDS;
+        Apply(u->GetMapId(), u->GetZoneId(), WEATHER_DRIZZLE);
+        return true;
+    }
+
     void UpdateWeather(uint32 /*diff*/)
     {
         uint32 now = Now();
@@ -175,9 +191,17 @@ namespace Dnd
             if (int32(now - z.untilMs) < 0)
                 continue;
             z.forced = false;
+            z.passing = false;
             z.untilMs = now + urand(6, 14) * MINUTE * IN_MILLISECONDS;
             Apply(c.map, c.zone, Roll(c, z.kind));
         }
+        // a passing rain (Call Lightning's) over a zone with no climate of its own clears again when it's done
+        for (auto& [key, z] : sNow)
+            if (z.passing && int32(now - z.untilMs) >= 0)
+            {
+                z.passing = false;
+                Apply(key.first, key.second, WEATHER_CLEAR);
+            }
     }
 
     // a player's buff follows the weather where they stand (gone indoors); and the zone's look on arrival

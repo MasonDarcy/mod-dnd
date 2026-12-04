@@ -1086,6 +1086,14 @@ namespace Dnd
         return std::max(0.3f, u->GetFloatValue(UNIT_FIELD_BOUNDINGRADIUS));
     }
 
+    // stunned, paralysed (held, or in a lair's grip), asleep, entranced, laughing helplessly, turned, banished, or down:
+    // incapacitated, and an incapacitated creature takes no reactions
+    bool CantReact(Combatant const& c)
+    {
+        return c.stunned > 0 || c.held || c.lairHeld || c.asleep || c.entranced || !c.laughingBy.IsEmpty() || c.turned ||
+            !c.banishedBy.IsEmpty() || c.downed;
+    }
+
     float MeleeRange(Unit const* a, Unit const* b)
     {
         return std::max(NOMINAL_MELEE_RANGE, a->GetCombatReach() + b->GetCombatReach() + 4.0f / 3.0f);
@@ -1322,6 +1330,9 @@ namespace Dnd
         // gore: weapons, claws and teeth draw blood (Blood Strike impact kits; the big splash on a crit)
         if (amount > 0 && (d.type == DMG_PIERCING || d.type == DMG_SLASHING || d.type == DMG_BLUDGEONING))
             d.victim->SendPlaySpellImpact(d.victim->GetGUID(), d.crit ? 11211 : 10467);
+        // and a creature a spell kills bursts apart
+        if (amount > 0 && !d.victim->IsAlive() && d.spell && !d.melee)
+            SpellKillGore(d);
         if (!note.empty())
             if (Encounter* e = EncounterOf(d.victim->GetGUID()))
                 for (Combatant const& c : e->order)

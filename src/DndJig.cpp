@@ -165,7 +165,7 @@ namespace Dnd
                         for (std::string const& sc : subs)
                         {
                             s.subclass = sc;
-                            if (KitHas(p, id))
+                            if (ClassGivesSpell(p, c, id))   // its kit, or (a wizard) its spellbook
                             {
                                 e.cls = c;
                                 e.sub = sc;
@@ -176,7 +176,7 @@ namespace Dnd
                             break;
                     }
                 if (!e.cls)
-                    continue;                    // nobody's kit at level 6 (a scroll's spell: the scrolls cover it)
+                    continue;                    // no class has it at level 6 (a 4th-level spell: the scrolls cover it)
                 if (a && a->slotLevel >= 0)
                 {
                     e.kind = "spell";

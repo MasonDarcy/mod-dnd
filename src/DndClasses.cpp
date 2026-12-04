@@ -819,6 +819,9 @@ namespace Dnd
         if (spellId == SPELL_MAGIC_MISSILE)
             if (Combatant* c = CombatantOf(p->GetGUID()); c && c->dartsLeft > 0)
                 return 0;                    // darts still to send from the one already cast
+        if (spellId == SPELL_FLAMING_SPHERE)
+            if (Combatant* c = CombatantOf(p->GetGUID()); c && c->sphereTurn)
+                return 0;                    // the sphere's own turn: the cast rolls it
         if (AtPactLevel(p) && (CasterLevel(p) == 0 || (SlotsLeft(p, PactLevel(p)) > 0 && spellLevel <= PactLevel(p))))
             return PactLevel(p);
         auto up = sUpcast.find(p->GetGUID());
