@@ -418,6 +418,7 @@ namespace Dnd
     std::vector<EncounterDef const*> AllEncounters();   // by id
     void LoadWorldData();
     void CheckSpawns(ChatHandler* handler, bool fix, float reach = 12.f);   // DndPlacement.cpp (reach: how far fix looks)
+    void CheckScenery(ChatHandler* handler, uint32 first, uint32 last);    // DndPlacement.cpp (Razorman's snow scenery)
     void ReviewMessage(Player* p, std::string const& msg);   // the placement review (DndPlacement.cpp)
     bool IsReviewing(Player* p);
     void ForgetReview(Player* p);

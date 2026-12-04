@@ -22,6 +22,7 @@
 #include "PathGenerator.h"
 #include "StringFormat.h"
 #include "VMapDefinitions.h"
+#include "GameObject.h"
 #include "Player.h"
 #include "WorldSession.h"
 #include <algorithm>
@@ -217,6 +218,78 @@ namespace Dnd
             out << "}\n";
             handler->PSendSysMessage("Corrections written to logs/dnd_spawnfix.json (python tools/apply_spawnfix.py keeps them).");
         }
+    }
+
+    // GM: Razorman's snow scenery (tools/make_scenery.py: gameobject spawns first..last, placed from the map tiles alone)
+    // checked against the server's collision data, which knows what the tiles don't: whether a spot is indoors (inside a
+    // building's WMO), under a roof or a bridge, on a floor above the ground, or in water. Where the open sky is above
+    // and the spot is down under a WMO's floor - Orgrimmar's streets are its WMO, the terrain lies far below - the
+    // walkable surface on top is tried instead. logs/dnd_scenery_check.json: {"bad": [guids], "moved": {guid: z}};
+    // `py tools/make_scenery.py reject` drops the bad and lifts the moved.
+    static char const* SceneryProblem(Map* map, float x, float y, float z)
+    {
+        PositionFullTerrainStatus st;
+        map->GetFullTerrainStatusForPosition(PHASEMASK_NORMAL, x, y, z + 0.5f, 2.f, st);
+        if (!st.outdoors)
+            return "indoors";
+        if (st.floorZ > INVALID_HEIGHT && std::fabs(st.floorZ - z) > 1.2f)
+            return "a floor above or below the ground here";
+        if (st.liquidInfo.Status != LIQUID_MAP_NO_WATER)
+            return "in water";
+        if (!map->isInLineOfSight(x, y, z + 1.f, x, y, z + 40.f, PHASEMASK_NORMAL, LINEOFSIGHT_CHECK_VMAP,
+                VMAP::ModelIgnoreFlags::Nothing))
+            return "under a roof";
+        return nullptr;
+    }
+
+    void CheckScenery(ChatHandler* handler, uint32 first, uint32 last)
+    {
+        std::vector<uint32> bad;
+        std::vector<std::pair<uint32, float>> moved;
+        uint32 good = 0, missing = 0, shown = 0;
+        for (uint32 guid = first; guid <= last; ++guid)
+        {
+            GameObjectData const* data = sObjectMgr->GetGameObjectData(guid);
+            if (!data)
+            {
+                ++missing;
+                continue;
+            }
+            Map* map = sMapMgr->CreateBaseMap(data->mapid);
+            if (!map)
+                continue;
+            map->LoadGrid(data->posX, data->posY);
+            float x = data->posX, y = data->posY, z = data->posZ;
+            char const* why = SceneryProblem(map, x, y, z);
+            if (!why)
+            {
+                ++good;
+                continue;
+            }
+            // the surface on top, if it's walkable ground under the open sky
+            float top = map->GetHeight(PHASEMASK_NORMAL, x, y, z + 150.f, true, 300.f);
+            if (top > INVALID_HEIGHT && top > z + 1.f && !SceneryProblem(map, x, y, top) && MeshDistance(map, x, y, top) < 1.f)
+            {
+                moved.push_back({ guid, top });
+                if (++shown <= 20)
+                    handler->PSendSysMessage("scenery {} ({:.1f}, {:.1f}): {} at {:.1f} - lifted to the surface at {:.1f}", guid, x, y,
+                        why, z, top);
+                continue;
+            }
+            bad.push_back(guid);
+            if (++shown <= 40)
+                handler->PSendSysMessage("scenery {} ({:.1f}, {:.1f}, {:.1f}): {}", guid, x, y, z, why);
+        }
+        handler->PSendSysMessage("mod-dnd scenerycheck: {} fine, {} to lift to the surface above, {} out of place{}", good,
+            moved.size(), bad.size(), missing == last - first + 1 ? " - no scenery spawned in that range" : "");
+        std::ofstream out("logs/dnd_scenery_check.json", std::ios::trunc);
+        out << "{\"bad\": [";
+        for (std::size_t i = 0; i < bad.size(); ++i)
+            out << (i ? ", " : "") << bad[i];
+        out << "], \"moved\": {";
+        for (std::size_t i = 0; i < moved.size(); ++i)
+            out << (i ? ", " : "") << Acore::StringFormat("\"{}\": {:.2f}", moved[i].first, moved[i].second);
+        out << "}}\n";
     }
 
     // GM: where does the walking route from A to B cross from one zone/area into another, and how wide is the way

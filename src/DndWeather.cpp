@@ -72,12 +72,14 @@ namespace Dnd
             { 1, 1637, { { WEATHER_CLEAR, 62 }, { WEATHER_GALE, 28 }, { WEATHER_THUNDERSTORM, 10 } } },                                               // Orgrimmar: Durotar sun, dust-winds, dry lightning
         };
         // Razorman Christmas (Dnd.Campaign razorman): a Winter Veil like no other - snow on the Barrens, and worse where the
-        // Warchief is keeping it
+        // Warchief is keeping it. Light snow is the rule and a clear sky the exception, so the snowed-in look holds (the
+        // Razorman client patch, tools/make_snow_patch.py, lays the snow on the ground); the heavier kinds - the ones that
+        // bite in a fight - are no more common than the encounters were tuned with
         std::vector<Climate> const sRazormanClimates =
         {
-            { 1, 17,   { { WEATHER_CLEAR, 30 }, { WEATHER_FLURRIES, 32 }, { WEATHER_SNOWFALL, 22 }, { WEATHER_BLIZZARD, 6 }, { WEATHER_GALE, 10 } } },  // the Barrens
-            { 1, 14,   { { WEATHER_CLEAR, 34 }, { WEATHER_FLURRIES, 30 }, { WEATHER_SNOWFALL, 22 }, { WEATHER_GALE, 14 } } },                          // Durotar
-            { 1, 1637, { { WEATHER_CLEAR, 22 }, { WEATHER_FLURRIES, 30 }, { WEATHER_SNOWFALL, 30 }, { WEATHER_BLIZZARD, 18 } } },                      // Orgrimmar
+            { 1, 17,   { { WEATHER_CLEAR, 8 }, { WEATHER_FLURRIES, 54 }, { WEATHER_SNOWFALL, 22 }, { WEATHER_BLIZZARD, 6 }, { WEATHER_GALE, 10 } } },   // the Barrens
+            { 1, 14,   { { WEATHER_CLEAR, 8 }, { WEATHER_FLURRIES, 56 }, { WEATHER_SNOWFALL, 22 }, { WEATHER_GALE, 14 } } },                           // Durotar
+            { 1, 1637, { { WEATHER_CLEAR, 6 }, { WEATHER_FLURRIES, 46 }, { WEATHER_SNOWFALL, 30 }, { WEATHER_BLIZZARD, 18 } } },                       // Orgrimmar
         };
         std::vector<Climate> const& Climates() { return IsRazorman() ? sRazormanClimates : sClimates; }
 

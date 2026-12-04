@@ -530,6 +530,7 @@ public:
             { "restart", HandleRestart, rbac::RBAC_PERM_COMMAND_DEBUG, Console::No },
             { "progress", HandleProgress, rbac::RBAC_PERM_COMMAND_DEBUG, Console::No },
             { "spawncheck", HandleSpawnCheck, rbac::RBAC_PERM_COMMAND_DEBUG, Console::Yes },
+            { "scenerycheck", HandleSceneryCheck, rbac::RBAC_PERM_COMMAND_DEBUG, Console::Yes },
             { "gateprobe", HandleGateProbe, rbac::RBAC_PERM_COMMAND_DEBUG, Console::Yes },
             { "gatefit", HandleGateFit, rbac::RBAC_PERM_COMMAND_DEBUG, Console::Yes },
             { "level", HandleLevel, rbac::RBAC_PERM_COMMAND_DEBUG, Console::No },
@@ -734,6 +735,13 @@ public:
     static bool HandleGateFit(ChatHandler* handler, float x1, float y1, float z1, float x2, float y2, float z2)
     {
         FitGate(handler, 0, x1, y1, z1, x2, y2, z2);
+        return true;
+    }
+
+    // .dnd scenerycheck [first last]: Razorman's snow scenery spawns (tools/rm_scenery.py) against the collision data
+    static bool HandleSceneryCheck(ChatHandler* handler, Optional<uint32> first, Optional<uint32> last)
+    {
+        CheckScenery(handler, first.value_or(9006001), last.value_or(9006999));
         return true;
     }
 
