@@ -144,23 +144,39 @@ namespace Dnd
             sLairs[encounterId] = actions;
     }
 
-    // "cleared:<encounter id>" or "found:<treat flag>": the lair action is off if anyone in the fight has it
+    // what switches a lair action off - a comma-separated list, off if ANY of it holds:
+    //   "cleared:<encounter id>" / "found:<treat flag>"  anyone in the fight has it (they dealt with it beforehand)
+    //   "story:<flag>"                                   the shared story has the flag (Razorman: the heist's preparations)
+    //   "if:<flag>"                                      the story does NOT have it: an action only some parties meet -
+    //                                                    the friends they made, come to help (kinds "aid" / "mend")
+    //   ("before:<n>" / "after:<n>", the boss's phases, are DndCombat.cpp LairRound's)
     bool LairStopped(LairAction const& a, std::vector<Player*> const& party)
     {
         if (a.stop.empty())
             return false;
-        std::size_t colon = a.stop.find(':');
-        if (colon == std::string::npos)
-            return false;
-        std::string kind = a.stop.substr(0, colon), what = a.stop.substr(colon + 1);
-        for (Player* p : party)
+        std::size_t from = 0;
+        while (from <= a.stop.size())
         {
-            if (kind == "cleared" && HasCleared(p, uint32(std::atoi(what.c_str()))))
+            std::size_t comma = a.stop.find(',', from);
+            std::string token = a.stop.substr(from, comma == std::string::npos ? std::string::npos : comma - from);
+            from = comma == std::string::npos ? a.stop.size() + 1 : comma + 1;
+            std::size_t colon = token.find(':');
+            if (colon == std::string::npos)
+                continue;
+            std::string kind = token.substr(0, colon), what = token.substr(colon + 1);
+            if (kind == "story" && StoryConds("story:" + what))
                 return true;
-            if (kind == "found")
-                for (std::string const& f : TreatFlags(p))
-                    if (f == what)
-                        return true;
+            if (kind == "if" && !StoryConds("story:" + what))
+                return true;
+            for (Player* p : party)
+            {
+                if (kind == "cleared" && HasCleared(p, uint32(std::atoi(what.c_str()))))
+                    return true;
+                if (kind == "found")
+                    for (std::string const& f : TreatFlags(p))
+                        if (f == what)
+                            return true;
+            }
         }
         return false;
     }

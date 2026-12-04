@@ -477,7 +477,8 @@ namespace Dnd
         for (auto const& [name, race] : races)
             if (StringEqualI(req, name))
                 return p->getRace() == race;
-        return false;
+        // a subrace ("Razorfen", "Bristleback", "Razormane": Razorman's tribes) - its own people's way of doing things
+        return IsSubrace(p, req.c_str());
     }
 
     // for treats (DndTreats.cpp): the same skill bonuses and requirements conversations use
@@ -720,12 +721,18 @@ namespace Dnd
     static void ShowNode(Player* p, Talk& t);
     static void Proceed(Player* p, Talk t, Creature* speaker, EncounterDef const* def, bool town, int32 next);
     static void ResolveRoll(Player* p);
-    // advantage from a clue: any one of a comma-separated list ("lame,found:lame_beast")
+    // advantage from a clue: any one of a comma-separated list ("lame,found:lame_beast"); "story:<flag>" is the shared
+    // story's (what the party did earlier on: a plan, an ally)
     static bool AnyClue(Talk const& t, std::string const& list)
     {
         for (std::string_view v : Acore::Tokenize(list, ',', false))
-            if (!v.empty() && t.clues.count(std::string(v)))
+        {
+            if (v.empty())
+                continue;
+            std::string clue(v);
+            if (t.clues.count(clue) || (clue.rfind("story:", 0) == 0 && StoryConds(clue)))
                 return true;
+        }
         return false;
     }
 

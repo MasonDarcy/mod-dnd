@@ -1843,14 +1843,24 @@ namespace Dnd
             }
             return;
         }
-        // "before:<n>" / "after:<n>": a lair action that waits for one of the boss's phases, or ends with it
+        // "before:<n>" / "after:<n>": a lair action that waits for one of the boss's phases, or ends with it (entries of
+        // the action's comma-separated stop list; DndEndgame.cpp LairStopped reads the others)
         auto phased = [&](LairAction const& a) {
-            bool before = a.stop.rfind("before:", 0) == 0, after = a.stop.rfind("after:", 0) == 0;
-            if (!before && !after)
-                return false;
-            int n = std::atoi(a.stop.c_str() + (before ? 7 : 6)) - 1;
-            bool happened = n >= 0 && n < 32 && (e.lairPhases & (1u << n));
-            return before ? !happened : happened;
+            std::size_t from = 0;
+            while (from < a.stop.size())
+            {
+                std::size_t comma = a.stop.find(',', from);
+                std::string token = a.stop.substr(from, comma == std::string::npos ? std::string::npos : comma - from);
+                from = comma == std::string::npos ? a.stop.size() : comma + 1;
+                bool before = token.rfind("before:", 0) == 0, after = token.rfind("after:", 0) == 0;
+                if (!before && !after)
+                    continue;
+                int n = std::atoi(token.c_str() + (before ? 7 : 6)) - 1;
+                bool happened = n >= 0 && n < 32 && (e.lairPhases & (1u << n));
+                if (before ? !happened : happened)
+                    return true;
+            }
+            return false;
         };
         // off: stopped by something the party did, or meant only for a bigger party than the fights are tuned for
         int tuned = TunedPartySize();
@@ -1874,6 +1884,41 @@ namespace Dnd
             if (!IsDowned(p))
                 standing.push_back(p);
         Player* at = standing.empty() ? party[D(int(party.size())) - 1] : standing[D(int(standing.size())) - 1];
+        if (a.kind == "aid" || a.kind == "mend")
+        {
+            // the party's friends, come to help (a stop "if:<flag>": only for the parties who made them)
+            Broadcast(e, Acore::StringFormat("|cff60ff60[Allies] {}|r - {}", a.name, a.text));
+            std::string detail;
+            if (a.kind == "mend")
+            {
+                for (Player* p : party)
+                {
+                    int heal = a.dice.Roll(false, detail);
+                    Broadcast(e, Acore::StringFormat("   {} recovers {} = |cff60ff60{}|r hit points.", p->GetName(), detail, heal));
+                    ApplyHeal(p, p, heal, nullptr);
+                }
+                return;
+            }
+            // one of the boss's side: its people first, the boss when it stands alone
+            std::vector<Unit*> foes;
+            for (Combatant& c : e.order)
+            {
+                Unit* u = c.player || c.gone || !c.alive ? nullptr : e.GetUnit(c);
+                if (u && u->IsAlive() && u != boss)
+                    foes.push_back(u);
+            }
+            Unit* target = foes.empty() ? boss : foes[D(int(foes.size())) - 1];
+            int dmg = a.dice.Roll(false, detail);
+            Broadcast(e, Acore::StringFormat("   {}: {} = |cffffffff{}|r {}", target->GetName(), detail, dmg, DmgTypeNames[a.type]));
+            DamageCtx d;
+            d.victim = target;
+            d.amount = dmg;
+            d.type = a.type;
+            ApplyDamage(d);
+            if (e.phase != Encounter::PHASE_DONE)
+                CheckEnd(e);
+            return;
+        }
         Broadcast(e, Acore::StringFormat("|cffd080ff[Lair] {}|r - {}", a.name, a.text));
         if (a.kind == "call")
         {

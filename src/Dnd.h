@@ -1230,7 +1230,9 @@ namespace Dnd
         std::string kind;                    // "burst": damage around someone (save for half); "grip": save or restrained
                                              // to the next round; "call": one more of the boss's people; "phase": the
                                              // boss changes, once, the first round it starts at or under `most`% of its
-                                             // hit points - `text` told, `dice` healed, `entry` its new look (0: keep)
+                                             // hit points - `text` told, `dice` healed, `entry` its new look (0: keep);
+                                             // "aid": the party's friends strike one of the boss's side for `dice`
+                                             // (no save); "mend": they heal everyone in the party `dice`
         std::string name, text;
         Dice dice;
         DmgType type = DMG_NECROTIC;
@@ -1239,7 +1241,9 @@ namespace Dnd
         float radius = 3.f;
         uint32 entry = 0;                    // call: who comes
         uint8 most = 2;                      // call: at most this many at once
-        std::string stop;                    // "cleared:<encounter id>" / "found:<treat flag>": off if anyone in the fight has it;
+        std::string stop;                    // a comma-separated list, off if any holds (DndEndgame.cpp LairStopped):
+                                             // "story:<flag>" set / "if:<flag>" not set (the shared story);
+                                             // "cleared:<encounter id>" / "found:<treat flag>": off if anyone in the fight has it;
                                              // "before:<n>" / "after:<n>": off until / once the lair's n-th action (a
                                              // phase, counted from 1) has happened
         uint8 partyMin = 1;                  // only when fights are tuned for this many players or more (tools/balance.py)

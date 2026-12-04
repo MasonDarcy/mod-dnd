@@ -12802,11 +12802,12 @@ namespace
                 Check(c, InCombat(Bot(c)), "the fight starts");
                 if (!InCombat(Bot(c)))
                     return;
-                CheckEq(c, MobC(c)->legendaryMax, 1, "one adventurer, and still a legendary action a round");
+                int floor = IsRazorman() ? 2 : 1;    // (its own floor: Razorman's Warchief takes two)
+                CheckEq(c, MobC(c)->legendaryMax, floor, "one adventurer, and still its legendary actions a round");
                 Player* b = AddBotAt(c, WIZ, 6, Bot(c)->GetPositionX() + 2.f, Bot(c)->GetPositionY());
                 GetSheet(b).tempHp = 100000;
                 OnPlayerMoved(b, b->GetPosition());
-                CheckEq(c, MobC(c)->legendaryMax, 1, "a second player joins: the same (tuned for the party size, not who comes)");
+                CheckEq(c, MobC(c)->legendaryMax, floor, "a second player joins: the same (tuned for the party size, not who comes)");
                 int extras = 0;
                 for (Combatant const& x : Enc(c)->order)
                     extras += x.extra;
@@ -12929,6 +12930,121 @@ namespace
                 Check(c, !SawBy(Bot(c), "[Lair]"), "and the lair stays quiet");
             });
             lairDone(s);
+        });
+
+        add("endgame.a_lair_stop_reads_the_story_and_any_of_a_list", [=](Script& s)
+        {
+            // "story:<flag>": off once the story has it; "if:<flag>": off until it does; a list: off if any holds
+            WorldSetup(s, LAIR_BOSS, 0.f, DWARF, LAIR_LEVEL);
+            Act(s, [LAIR_OTHER](Ctx& c)
+            {
+                if (Skipped(c))
+                    return;
+                std::string const flag = "story:test_lair_flag";
+                StoryTestSet(flag, 0);
+                std::vector<Player*> party{ Bot(c) };
+                LairAction a;
+                a.kind = "burst";
+                a.stop = "story:test_lair_flag";
+                Check(c, !LairStopped(a, party), "story: the flag isn't set - the hazard is on");
+                a.stop = "if:test_lair_flag";
+                Check(c, LairStopped(a, party), "if: the flag isn't set - the friend doesn't come");
+                a.stop = "cleared:" + std::to_string(LAIR_OTHER) + ",story:test_lair_flag";
+                Check(c, !LairStopped(a, party), "a list with nothing in it true: on");
+                StoryTestSet(flag, 1);
+                Check(c, LairStopped(a, party), "the story half of the list holds: off");
+                a.stop = "if:test_lair_flag";
+                Check(c, !LairStopped(a, party), "if: the flag is set - the friend comes");
+                a.stop = "before:1,if:test_lair_flag";
+                Check(c, !LairStopped(a, party), "a phase entry is LairRound's, not this: the rest decides");
+                StoryTestSet(flag, 0);
+            });
+            restoreGroup(s);
+        });
+        auto alliesFight = [LAIR_BOSS, LAIR_LEVEL](Script& s, LairAction a, bool hurt)
+        {
+            WorldSetup(s, LAIR_BOSS, 0.f, DWARF, LAIR_LEVEL);
+            Act(s, [a, hurt, LAIR_BOSS](Ctx& c)
+            {
+                if (Skipped(c))
+                    return;
+                SetTestLair(LAIR_BOSS, { a });
+                ClearMsgs();
+                if (hurt)
+                    Bot(c)->SetHealth(Bot(c)->GetMaxHealth() / 2);
+                c.v["boss"] = float(Mob(c, 0)->GetHealth());
+                c.v["bot"] = float(Bot(c)->GetHealth());
+                Mob(c, 0)->SetFaction(14);
+                sFallback = 3;                       // every die a 3: 2d6 is 6
+                StartEncounter(Mob(c, 0), Bot(c));
+                Check(c, InCombat(Bot(c)), "the boss fight starts");
+            });
+            s.Until([](Ctx& c)
+            {
+                if (Skipped(c))
+                    return true;
+                if (!SawBy(Bot(c), "[Allies]"))
+                    return false;
+                c.v["boss_after"] = float(Mob(c, 0)->GetHealth());
+                c.v["bot_after"] = float(Bot(c)->GetHealth());
+                return true;
+            }, "the party's friends to act at the top of the first round", 8000);
+        };
+        add("endgame.the_partys_friends_strike_the_bosss_side", [=](Script& s)
+        {
+            LairAction a;
+            a.kind = "aid";
+            a.name = "Test Friends";
+            a.dice = Dice{ 2, 6, 0 };
+            a.type = DMG_FORCE;
+            alliesFight(s, a, false);
+            Act(s, [](Ctx& c)
+            {
+                if (Skipped(c))
+                    return;
+                CheckEq(c, c.v["boss"] - c.v["boss_after"], 6, "2d6 (two 3s) off the boss, who stands alone");
+                Check(c, SawBy(Bot(c), "Test Friends"), "the friends are named in the log");
+            });
+            lairDone(s);
+        });
+        add("endgame.the_partys_friends_patch_them_up", [=](Script& s)
+        {
+            LairAction a;
+            a.kind = "mend";
+            a.name = "Test Mend";
+            a.dice = Dice{ 2, 6, 0 };
+            alliesFight(s, a, true);
+            Act(s, [](Ctx& c)
+            {
+                if (Skipped(c))
+                    return;
+                CheckEq(c, c.v["bot_after"] - c.v["bot"], 6, "2d6 (two 3s) back on the hurt bot");
+                CheckEq(c, c.v["boss"], c.v["boss_after"], "and nothing done to the boss");
+            });
+            lairDone(s);
+        });
+        add("dialogue.a_subrace_is_a_requirement", [=](Script& s)
+        {
+            // "Razorfen" / "Bristleback" / "Razormane" (or any subrace): the tribe's own way of doing a thing
+            WorldSetup(s, LAIR_BOSS, 0.f, DWARF, LAIR_LEVEL);
+            Act(s, [](Ctx& c)
+            {
+                if (Skipped(c))
+                    return;
+                Player* b = Bot(c);
+                auto& picks = GetSheet(b).picks;
+                std::vector<std::string> kept = picks;
+                picks.erase(std::remove_if(picks.begin(), picks.end(),
+                    [](std::string const& k) { return k.rfind("subrace:", 0) == 0; }), picks.end());
+                Check(c, !MeetsRequirement(b, "Razorfen"), "no subrace: not a Razorfen");
+                picks.push_back("subrace:Razorfen");
+                Check(c, MeetsRequirement(b, "Razorfen"), "a Razorfen meets the Razorfen's option");
+                Check(c, MeetsRequirement(b, "razorfen"), "(whatever the case)");
+                Check(c, !MeetsRequirement(b, "Bristleback"), "but not the Bristleback's");
+                Check(c, !MeetsRequirement(b, "Gnome"), "and a subrace isn't a race");
+                picks = kept;
+            });
+            restoreGroup(s);
         });
 
         // ------------------------------------------------------------ boss phases and the lair actions that wait on them
@@ -13260,16 +13376,41 @@ namespace
                 }
                 LoadEndgame();
                 std::vector<LairAction> const* lair = GetLair(342);
-                Check(c, lair && lair->size() == 8, "the Warchief's hold has eight lair actions");
-                if (!lair || lair->size() < 8)
+                Check(c, lair && lair->size() == 20, "the Warchief's hold has twenty lair actions");
+                if (!lair || lair->size() < 20)
                     return;
-                Check(c, (*lair)[0].kind == "phase" && (*lair)[0].most == 60 && (*lair)[0].entry == 4527,
-                    "at 60%: the disguise tears, and he is Thrall");
-                Check(c, (*lair)[1].kind == "phase" && (*lair)[1].most == 30, "at 30%: Winter's Wrath");
-                int waits = 0;
+                Check(c, (*lair)[0].kind == "phase" && (*lair)[0].most == 66 && (*lair)[0].entry == 4527,
+                    "at 66%: the disguise tears, and he is Thrall");
+                Check(c, (*lair)[1].kind == "phase" && (*lair)[1].most == 33, "at 33%: Winter's Wrath");
+                int waits = 0, friends = 0, mended = 0;
                 for (LairAction const& a : *lair)
-                    waits += a.stop.rfind("before:", 0) == 0 || a.stop.rfind("after:", 0) == 0;
-                CheckEq(c, waits, 3, "three actions keyed to his phases");
+                {
+                    waits += a.stop.find("before:") != std::string::npos || a.stop.find("after:") != std::string::npos;
+                    friends += (a.kind == "aid" || a.kind == "mend") && a.stop.rfind("if:", 0) == 0;
+                    mended += a.kind == "mend";
+                }
+                CheckEq(c, waits, 6, "six actions keyed to his phases");
+                CheckEq(c, friends, 8, "eight of the party's friends, each only for those who made them");
+                CheckEq(c, mended, 3, "three of them patch the party up");
+                bool sappersFixed = false;
+                for (LairAction const& a : *lair)
+                    sappersFixed |= a.kind == "call" && a.entry == 9100089 && a.stop.find("story:plan_sappers") != std::string::npos;
+                Check(c, sappersFixed, "the sappers' road, which skips the sentries, still keeps the honor guard away");
+                // every act ends on a climax: a boss with phases, its own hazards, and friends from that act's road
+                for (uint32 boss : { 304u, 316u, 327u, 333u })
+                {
+                    std::vector<LairAction> const* l = GetLair(boss);
+                    int phases = 0, hazards = 0, allies = 0;
+                    if (l)
+                        for (LairAction const& a : *l)
+                        {
+                            phases += a.kind == "phase";
+                            hazards += a.kind == "burst" || a.kind == "grip" || a.kind == "call";
+                            allies += a.kind == "aid" || a.kind == "mend";
+                        }
+                    Check(c, phases >= 1 && hazards >= 3 && allies >= 2,
+                        Acore::StringFormat("encounter {}: {} phases, {} hazards, {} allies", boss, phases, hazards, allies));
+                }
                 Check(c, HasRewards(342) && HasRewards(341) && HasRewards(312) && HasRewards(334),
                     "the finale, the tree, the carver and the planning fire pay rewards");
                 EncounterDef const* def = GetEncounterDef(342);
