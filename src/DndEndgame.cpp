@@ -28,6 +28,7 @@
 #include "ScriptMgr.h"
 #include "ScriptedGossip.h"
 #include "SpellScript.h"
+#include "SpellMgr.h"
 #include "SpellScriptLoader.h"
 #include "StringFormat.h"
 #include <map>
@@ -40,6 +41,7 @@ namespace Dnd
     {
         uint32 item = 0, count = 1, money = 0, title = 0;
         std::string cond;                    // a story condition it waits on (how it went: "story:thrall_redeemed"); "" always
+        uint32 spell = 0;                    // a spell learnt (tools/endgame.py LEARNT_SPELLS: each has its own script)
     };
     static std::map<uint32, std::vector<Reward>> sRewards;
 
@@ -97,12 +99,12 @@ namespace Dnd
                 a.partyMin = f[12].Get<uint8>();
                 sLairs[f[0].Get<uint32>()].push_back(a);
             } while (r->NextRow());
-        if (QueryResult r = WorldDatabase.Query("SELECT encounter_id, item, count, money, title, cond FROM dnd_encounter_reward"))
+        if (QueryResult r = WorldDatabase.Query("SELECT encounter_id, item, count, money, title, cond, spell FROM dnd_encounter_reward"))
             do
             {
                 Field* f = r->Fetch();
                 sRewards[f[0].Get<uint32>()].push_back({ f[1].Get<uint32>(), f[2].Get<uint32>(), f[3].Get<uint32>(), f[4].Get<uint32>(),
-                    f[5].Get<std::string>() });
+                    f[5].Get<std::string>(), f[6].Get<uint32>() });
             } while (r->NextRow());
         if (QueryResult r = WorldDatabase.Query("SELECT entry, label, say, map, x, y, z, o, zone, level FROM dnd_portal ORDER BY entry, idx"))
             do
@@ -195,6 +197,12 @@ namespace Dnd
                     t ? t->Name1 : "something", def.name));
                 GiveOrMail(p, r.item, r.count);
             }
+            if (r.spell && !p->HasSpell(r.spell))
+                if (SpellInfo const* info = sSpellMgr->GetSpellInfo(r.spell))
+                {
+                    p->learnSpell(r.spell);
+                    Log(p, Acore::StringFormat("|cffff9040You learn {}. (It's in your spellbook.)|r", info->SpellName[0]));
+                }
             if (r.title)
                 if (CharTitlesEntry const* title = sCharTitlesStore.LookupEntry(r.title))
                 {
@@ -390,6 +398,34 @@ public:
 
 // an elixir: its effects worn until the end of the next fight; a Bonus Action in one, like a potion. The stock aura
 // never lands (the D&D effects stand in for it)
+// Spirit of the Wind (202001; Razorman Christmas: Mangletooth's thanks, tools/rm_act2.py REWARDS): Sprint's run - 70%
+// faster for 10 seconds, again after 10 (tools/make_patch.py) - but only out of a fight: in one, movement is the turn's
+class spell_dnd_spirit_of_the_wind : public SpellScript
+{
+    PrepareSpellScript(spell_dnd_spirit_of_the_wind);
+
+    SpellCastResult CheckCast()
+    {
+        Player* p = GetCaster() ? GetCaster()->ToPlayer() : nullptr;
+        if (p && Dnd::InCombat(p))
+        {
+            Dnd::Error(p, "The wind won't hurry you through a fight.");
+            return SPELL_FAILED_DONT_REPORT;
+        }
+        if (p && Dnd::IsDowned(p))
+        {
+            Dnd::Error(p, "You can't run while you're down.");
+            return SPELL_FAILED_DONT_REPORT;
+        }
+        return SPELL_CAST_OK;
+    }
+
+    void Register() override
+    {
+        OnCheckCast += SpellCheckCastFn(spell_dnd_spirit_of_the_wind::CheckCast);
+    }
+};
+
 class spell_dnd_elixir : public SpellScript
 {
     PrepareSpellScript(spell_dnd_elixir);
@@ -460,5 +496,6 @@ void AddSC_dnd_endgame()
 {
     new npc_dnd_portal();
     RegisterSpellScript(spell_dnd_elixir);
+    RegisterSpellScript(spell_dnd_spirit_of_the_wind);
     new DndEndgamePlayerScript();
 }

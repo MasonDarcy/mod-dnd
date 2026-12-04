@@ -222,10 +222,10 @@ namespace Dnd
         }
         if (HasInvocation(p, "Beguiling Influence") && (StringEqualI(s.name, "Deception") || StringEqualI(s.name, "Persuasion")))
             return true;                     // the invocation: Deception and Persuasion
-        if (IsClass(p, CLASS_BARD) && Level(p) >= 3 && IsSubclass(p, "Lore") &&
+        if (ClassLevel(p, CLASS_BARD) >= 3 && IsSubclass(p, "Lore") &&
             (StringEqualI(s.name, "Perception") || StringEqualI(s.name, "Insight") || StringEqualI(s.name, "Investigation")))
             return true;                     // College of Lore: three more skills
-        if (IsClass(p, CLASS_BARD) && Level(p) >= 3 && (StringEqualI(s.name, "Persuasion") || StringEqualI(s.name, "Deception")))
+        if (ClassLevel(p, CLASS_BARD) >= 3 && (StringEqualI(s.name, "Persuasion") || StringEqualI(s.name, "Deception")))
             return true;                     // (the bard's Expertise skills)
         for (std::string const& k : sh.picks)
             if (k.rfind("skill:", 0) == 0 && StringEqualI(k.substr(6), s.name))
@@ -240,9 +240,9 @@ namespace Dnd
     {
         bool expert = HasExpertise(p, s.name);           // a rogue's Expertise (it comes with proficiency)
         int prof = Proficient(p, s) || expert ? Prof(Level(p)) : 0;
-        if (!prof && IsClass(p, CLASS_BARD) && Level(p) >= 2)
+        if (!prof && ClassLevel(p, CLASS_BARD) >= 2)
             prof = Prof(Level(p)) / 2;                    // Jack of All Trades
-        if (!prof && IsFighter(p) && Level(p) >= 7 && IsSubclass(p, "Champion") &&
+        if (!prof && ClassLevel(p, CLASS_FIGHTER) >= 7 && IsSubclass(p, "Champion") &&
             (s.ability == STR || s.ability == DEX || s.ability == CON))
             prof = (Prof(Level(p)) + 1) / 2;              // Remarkable Athlete
         if (expert)
@@ -277,7 +277,7 @@ namespace Dnd
     void SendDetails(Player* p)
     {
         std::string bonuses, flags;
-        bool jack = IsClass(p, CLASS_BARD) && Level(p) >= 2;
+        bool jack = ClassLevel(p, CLASS_BARD) >= 2;
         for (SkillDef const& s : sSkills)
         {
             bonuses += (bonuses.empty() ? "" : ",") + std::to_string(SkillBonus(p, s));
@@ -419,6 +419,7 @@ namespace Dnd
         PushSheet(p);
         PushSkills(p);
         Send(p, "C^done");
+        PushPendingChoices(p);
         Log(p, Acore::StringFormat("|cffffd100{} the {} - STR {} DEX {} CON {} INT {} WIS {} CHA {}. Skills: {}, {}, {}, {}.|r",
             p->GetName(), bg->name, sh.abil[STR], sh.abil[DEX], sh.abil[CON], sh.abil[INT], sh.abil[WIS], sh.abil[CHA],
             skills[0], skills[1], skills[2], skills[3]));
@@ -467,9 +468,9 @@ namespace Dnd
                     return GetSheet(p).abil[i] >= need;
             return false;
         }
-        for (uint8 c = CLASS_WIZARD; c <= CLASS_DND_WARLOCK; ++c)
-            if (StringEqualI(req, ClassInfo(c)->name))
-                return GetSheet(p).cls == c;
+        for (uint8 c = CLASS_WIZARD; c <= CLASS_CLERIC; ++c)
+            if (ClassInfo(c)->id == c && StringEqualI(req, ClassInfo(c)->name))
+                return IsClass(p, c);            // (any class they have levels in)
         static std::pair<char const*, uint8> const races[] = { { "Human", RACE_HUMAN }, { "Dwarf", RACE_DWARF },
             { "NightElf", RACE_NIGHTELF }, { "Gnome", RACE_GNOME }, { "Draenei", RACE_DRAENEI }, { "Orc", RACE_ORC },
             { "Undead", RACE_UNDEAD_PLAYER }, { "Tauren", RACE_TAUREN }, { "Troll", RACE_TROLL }, { "BloodElf", RACE_BLOODELF } };

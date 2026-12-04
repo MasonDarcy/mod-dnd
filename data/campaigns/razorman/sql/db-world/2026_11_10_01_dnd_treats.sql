@@ -55,6 +55,7 @@ INSERT INTO `dnd_treat` VALUES
 (628, 1, 2052.210, -4813.460, 22.741, 0.2967, 0, 'Athletics', 15, '', '', 9001628, 10, 65000, 1710, 1, '', '', '', 'Kodo-hide bundles stacked to the roof of a store in the Valley of Honor. You restack them to get at the back, and find the Valley''s Winter Veil fund, hidden from the Kor''kron. Tucked in with it: a Potion of Superior Healing.', 'The stack comes down on you. You leave before anyone sees.', '', '', 'stack', '', '', '', '', '');
 
 DELETE FROM `gameobject_template` WHERE `entry` BETWEEN 9100100 AND 9100190;
+DELETE FROM `gameobject_template` WHERE `entry` BETWEEN 9100200 AND 9100799;
 INSERT INTO `gameobject_template` (`entry`, `type`, `displayId`, `name`, `size`, `ScriptName`) VALUES
 (9100100, 10, 293, 'Pile of Skulls', 0.8, 'go_dnd_treat'),
 (9100101, 10, 6961, 'Broken Cart', 0.7, 'go_dnd_treat'),
@@ -107,6 +108,12 @@ INSERT INTO `gameobject` (`guid`, `id`, `map`, `spawnMask`, `phaseMask`, `positi
 (9001626, 9100107, 1, 1, 1, 1974.700, -4264.860, 32.423, 3.5430, 0, 0, 0.97992, -0.19937, 0, 100, 1),
 (9001627, 9100114, 1, 1, 1, 1910.660, -4754.650, 33.670, 1.7683, 0, 0, 0.77337, 0.63396, 0, 100, 1),
 (9001628, 9100102, 1, 1, 1, 2052.210, -4813.460, 22.741, 0.2967, 0, 0, 0.14781, 0.98902, 0, 100, 1);
+
+-- the props: the dressing round the finds (tools/props.py), not selectable
+DELETE FROM `gameobject_template_addon` WHERE `entry` BETWEEN 9100200 AND 9100799;
+
+DELETE FROM `gameobject` WHERE `guid` BETWEEN 9005000 AND 9014999;
+
 
 -- the stock quest givers whose spots the treats took
 DELETE FROM `creature` WHERE `guid` IN (0);

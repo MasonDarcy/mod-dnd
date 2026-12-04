@@ -26,6 +26,7 @@
 #include "Random.h"
 #include "SpellAuras.h"
 #include "StringFormat.h"
+#include "Tokenize.h"
 #include "CellImpl.h"
 #include "GridNotifiers.h"
 #include "GridNotifiersImpl.h"
@@ -100,7 +101,7 @@ namespace Dnd
     namespace { std::unordered_map<ObjectGuid, int> sInspired; }   // an ally -> the die they hold
 
     int InspirationMax(Player* p) { return IsClass(p, CLASS_BARD) ? std::max(1, Mod(GetSheet(p).abil[CHA])) : 0; }
-    int InspirationDie(Player* p) { return Level(p) >= 5 ? 8 : 6; }
+    int InspirationDie(Player* p) { return ClassLevel(p, CLASS_BARD) >= 5 ? 8 : 6; }
 
     void Inspire(Player* bard, Player* ally)
     {
@@ -171,10 +172,14 @@ namespace Dnd
         return itr == sShapes.end() ? GetSheet(p).tempHp : itr->second.savedTempHp;
     }
 
-    int WildShapeMax(Player* p) { return IsClass(p, CLASS_DND_DRUID) && Level(p) >= 2 ? 2 : 0; }
+    int WildShapeMax(Player* p) { return ClassLevel(p, CLASS_DND_DRUID) >= 2 ? 2 : 0; }
 
     // ---------------------------------------------------------------- the cleric
-    int ChannelMax(Player* p) { return IsClass(p, CLASS_CLERIC) && Level(p) >= 2 ? (Level(p) >= 6 ? 2 : 1) : 0; }
+    int ChannelMax(Player* p)
+    {
+        int lvl = ClassLevel(p, CLASS_CLERIC);
+        return lvl >= 2 ? (lvl >= 6 ? 2 : 1) : 0;
+    }
     int WrathMax(Player* p) { return IsClass(p, CLASS_CLERIC) && IsSubclass(p, "Tempest") ? std::max(1, Mod(GetSheet(p).abil[WIS])) : 0; }
     int HealBonus(Player* p, int spellLevel)
     {
@@ -233,8 +238,142 @@ namespace Dnd
         return CLASS_WIZARD;
     }
 
-    bool IsClass(Player* p, uint8 cls) { return p && GetSheet(p).cls == cls; }
-    bool IsCaster(Player* p) { return p && ClassInfo(p)->cast != ABILITY_COUNT; }
+    // ---------------------------------------------------------------- multiclassing
+    // BG3's rules: at any level-up a level in any class, no ability minimums. The first class is the WoW class's (it gives
+    // the saving throws and the starting skills); each class's features follow its own level, the proficiency bonus the
+    // character's. Spell slots pool the full casters' levels (5e's multiclass table); Pact Magic stays apart.
+    std::vector<uint8> const& PlayableClasses()
+    {
+        static std::vector<uint8> const list = { CLASS_FIGHTER, CLASS_BARBARIAN, CLASS_DND_ROGUE, CLASS_MONK, CLASS_WIZARD,
+            CLASS_DND_WARLOCK, CLASS_BARD, CLASS_DND_DRUID, CLASS_CLERIC };
+        return list;
+    }
+
+    uint8 ClassByName(std::string const& name)
+    {
+        for (uint8 c : PlayableClasses())
+            if (StringEqualI(name, ClassInfo(c)->name))
+                return c;
+        return CLASS_NONE;
+    }
+
+    int ClassLevel(Player* p, uint8 cls)
+    {
+        if (!p)
+            return 0;
+        Sheet& s = GetSheet(p);
+        int n = cls == s.cls ? 1 : 0;
+        for (int i = 0; i < Level(p) - 1; ++i)
+            if ((i < int(s.track.size()) ? s.track[i] : s.cls) == cls)
+                ++n;
+        return n;
+    }
+
+    std::vector<std::pair<uint8, int>> ClassLevels(Player* p)
+    {
+        std::vector<std::pair<uint8, int>> out;
+        uint8 first = GetSheet(p).cls;
+        out.emplace_back(first, ClassLevel(p, first));
+        for (uint8 c : PlayableClasses())
+            if (c != first)
+                if (int n = ClassLevel(p, c))
+                    out.emplace_back(c, n);
+        return out;
+    }
+
+    bool Multiclassed(Player* p) { return ClassLevels(p).size() > 1; }
+
+    int ClassPending(Player* p) { return std::max(0, Level(p) - 1 - int(GetSheet(p).track.size())); }
+
+    static bool FullCaster(uint8 cls)
+    {
+        return cls == CLASS_WIZARD || cls == CLASS_SORCERER || cls == CLASS_BARD || cls == CLASS_DND_DRUID || cls == CLASS_CLERIC;
+    }
+
+    int CasterLevel(Player* p)
+    {
+        int n = 0;
+        for (auto const& [c, lvl] : ClassLevels(p))
+            if (FullCaster(c))
+                n += lvl;
+        return n;
+    }
+
+    int ClassSlotsMax(Player* p, uint8 cls, int spellLevel)
+    {
+        int lvl = ClassLevel(p, cls);
+        if (!lvl)
+            return 0;
+        if (cls == CLASS_DND_WARLOCK)
+            return spellLevel == PactLevel(p) ? PactSlots(p) : 0;
+        return FullCaster(cls) ? SlotsMaxAt(lvl, spellLevel) : 0;
+    }
+
+    std::string SubclassOf(Player* p, uint8 cls)
+    {
+        std::string const& all = GetSheet(p).subclass;
+        for (std::string_view v : Acore::Tokenize(all, ',', false))
+            for (char const* name : ClassInfo(cls)->subclasses)
+                if (StringEqualI(std::string(v), name))
+                    return name;
+        return "";
+    }
+
+    uint8 SubclassClass(std::string const& subclass)
+    {
+        for (ClassDef const& c : sClasses)
+            for (char const* name : c.subclasses)
+                if (StringEqualI(subclass, name))
+                    return c.id;
+        return CLASS_NONE;
+    }
+
+    namespace { std::unordered_map<ObjectGuid, uint8> sCastingAs; }   // the class the last spell was cast as
+
+    uint8 CastingClass(Player* p)
+    {
+        auto itr = sCastingAs.find(p->GetGUID());
+        if (itr != sCastingAs.end() && ClassLevel(p, itr->second) > 0)
+            return itr->second;
+        return GetSheet(p).cls;
+    }
+
+    // of the classes that give the spell, the one with the best casting ability
+    void NoteCastingClass(Player* p, uint32 spellId)
+    {
+        Sheet& s = GetSheet(p);
+        uint8 best = CLASS_NONE;
+        for (auto const& [c, lvl] : ClassLevels(p))
+        {
+            Ability a = ClassInfo(c)->cast;
+            if (a == ABILITY_COUNT || !ClassGivesSpell(p, c, spellId))
+                continue;
+            if (best == CLASS_NONE || s.abil[a] > s.abil[ClassInfo(best)->cast])
+                best = c;
+        }
+        if (best == CLASS_NONE)
+            sCastingAs.erase(p->GetGUID());
+        else
+            sCastingAs[p->GetGUID()] = best;
+    }
+
+    int ExtraAttacks(Player* p)
+    {
+        bool extra = ClassLevel(p, CLASS_FIGHTER) >= 5 || ClassLevel(p, CLASS_BARBARIAN) >= 5 || ClassLevel(p, CLASS_MONK) >= 5 ||
+            (ClassLevel(p, CLASS_BARD) >= 6 && IsSubclass(p, "Valor")) || HasInvocation(p, "Thirsting Blade");
+        return extra ? 1 : 0;
+    }
+
+    bool IsClass(Player* p, uint8 cls) { return p && ClassLevel(p, cls) > 0; }
+    bool IsCaster(Player* p)
+    {
+        if (!p)
+            return false;
+        for (auto const& [c, lvl] : ClassLevels(p))
+            if (ClassInfo(c)->cast != ABILITY_COUNT)
+                return true;
+        return false;
+    }
 
     // body armour on? (anything with real armour value in the chest slot)
     static bool WearsArmour(Player* p)
@@ -255,36 +394,36 @@ namespace Dnd
         if (WearsArmour(p))
             return 0;
         Sheet& s = GetSheet(p);
-        switch (s.cls)
-        {
-            case CLASS_BARBARIAN: return 10 + Mod(s.abil[DEX]) + Mod(s.abil[CON]);
-            case CLASS_MONK:      return HasShield(p) ? 0 : 10 + Mod(s.abil[DEX]) + Mod(s.abil[WIS]);
-            case CLASS_SORCERER:  return s.subclass.rfind("Draconic", 0) == 0 ? 13 + Mod(s.abil[DEX]) : 0;
-            default:              return 0;
-        }
+        int best = 0;                                // (a barbarian-monk has both: the better one counts, never both)
+        if (IsClass(p, CLASS_BARBARIAN))
+            best = std::max(best, 10 + Mod(s.abil[DEX]) + Mod(s.abil[CON]));
+        if (IsClass(p, CLASS_MONK) && !HasShield(p))
+            best = std::max(best, 10 + Mod(s.abil[DEX]) + Mod(s.abil[WIS]));
+        if (IsClass(p, CLASS_SORCERER) && SubclassOf(p, CLASS_SORCERER).rfind("Draconic", 0) == 0)
+            best = std::max(best, 13 + Mod(s.abil[DEX]));
+        return best;
     }
 
     float ClassSpeedBonus(Player* p)
     {
-        Sheet& s = GetSheet(p);
-        int lvl = Level(p);
-        if (s.cls == CLASS_BARBARIAN && lvl >= 5 && !WearsHeavyArmour(p))
-            return 3.f;                              // Fast Movement
-        if (s.cls == CLASS_MONK && lvl >= 2 && !WearsArmour(p) && !HasShield(p))
-            return lvl >= 6 ? 4.5f : 3.f;            // Unarmored Movement
-        return 0.f;
+        float bonus = 0.f;                           // (both: the better)
+        if (ClassLevel(p, CLASS_BARBARIAN) >= 5 && !WearsHeavyArmour(p))
+            bonus = 3.f;                             // Fast Movement
+        int monk = ClassLevel(p, CLASS_MONK);
+        if (monk >= 2 && !WearsArmour(p) && !HasShield(p))
+            bonus = std::max(bonus, monk >= 6 ? 4.5f : 3.f);     // Unarmored Movement
+        return bonus;
     }
 
     int ClassHpBonus(Player* p)
     {
-        Sheet& s = GetSheet(p);
-        return s.cls == CLASS_SORCERER && s.subclass.rfind("Draconic", 0) == 0 ? Level(p) : 0;     // Draconic Resilience
+        return SubclassOf(p, CLASS_SORCERER).rfind("Draconic", 0) == 0 ? ClassLevel(p, CLASS_SORCERER) : 0;   // Draconic Resilience
     }
 
     // the dragon's element for a Draconic sorcerer (DMG_TYPE_COUNT: none)
     DmgType DraconicElement(Player* p)
     {
-        std::string const& sub = GetSheet(p).subclass;
+        std::string sub = SubclassOf(p, CLASS_SORCERER);
         if (sub == "Draconic Red")
             return DMG_FIRE;
         if (sub == "Draconic White")
@@ -295,23 +434,26 @@ namespace Dnd
     }
 
     // ---------------------------------------------------------------- resources
-    int RageMax(Player* p) { return IsClass(p, CLASS_BARBARIAN) ? (Level(p) >= 6 ? 4 : (Level(p) >= 3 ? 3 : 2)) : 0; }
-    int KiMax(Player* p) { return IsClass(p, CLASS_MONK) && Level(p) >= 2 ? Level(p) : 0; }
-    int SorceryMax(Player* p) { return IsClass(p, CLASS_SORCERER) && Level(p) >= 2 ? Level(p) : 0; }
-    int SneakDice(Player* p) { return IsClass(p, CLASS_DND_ROGUE) ? (Level(p) + 1) / 2 : 0; }
-    int MartialDie(Player* p) { return Level(p) >= 5 ? 6 : 4; }
+    int RageMax(Player* p)
+    {
+        int lvl = ClassLevel(p, CLASS_BARBARIAN);
+        return lvl ? (lvl >= 6 ? 4 : (lvl >= 3 ? 3 : 2)) : 0;
+    }
+    int KiMax(Player* p) { int lvl = ClassLevel(p, CLASS_MONK); return lvl >= 2 ? lvl : 0; }
+    int SorceryMax(Player* p) { int lvl = ClassLevel(p, CLASS_SORCERER); return lvl >= 2 ? lvl : 0; }
+    int SneakDice(Player* p) { return (ClassLevel(p, CLASS_DND_ROGUE) + 1) / 2; }
+    int MartialDie(Player* p) { return ClassLevel(p, CLASS_MONK) >= 5 ? 6 : 4; }
     int KiDC(Player* p) { return 8 + Prof(Level(p)) + Mod(GetSheet(p).abil[WIS]); }
 
     bool HasExpertise(Player* p, std::string const& skill)
     {
-        if (IsClass(p, CLASS_BARD))
-            return Level(p) >= 3 && (skill == "Persuasion" || skill == "Deception");   // the bard's Expertise
-        if (!IsClass(p, CLASS_DND_ROGUE))
-            return false;
-        // Expertise: Stealth and Sleight of Hand at 1, Perception and Investigation at 6
-        if (skill == "Stealth" || skill == "Sleight of Hand")
+        if (ClassLevel(p, CLASS_BARD) >= 3 && (skill == "Persuasion" || skill == "Deception"))
+            return true;                             // the bard's Expertise
+        // the rogue's Expertise: Stealth and Sleight of Hand at 1, Perception and Investigation at 6
+        int rogue = ClassLevel(p, CLASS_DND_ROGUE);
+        if (rogue >= 1 && (skill == "Stealth" || skill == "Sleight of Hand"))
             return true;
-        return Level(p) >= 6 && (skill == "Perception" || skill == "Investigation");
+        return rogue >= 6 && (skill == "Perception" || skill == "Investigation");
     }
 
     // ---------------------------------------------------------------- Hide
@@ -591,25 +733,28 @@ namespace Dnd
     {
         if (!IsClass(p, CLASS_BARBARIAN))
             return false;
-        if (Level(p) >= 6 && IsSubclass(p, "Bear Totem"))
+        if (ClassLevel(p, CLASS_BARBARIAN) >= 6 && IsSubclass(p, "Bear Totem"))
             return true;
         Combatant* c = CombatantOf(p->GetGUID());
         return c && c->raging;
     }
 
     void ForgetClasses(ObjectGuid g) { sMeta.erase(g); sCastMeta.erase(g); sSneak.erase(g); sShapes.erase(g); sInspired.erase(g);
-        sUpcast.erase(g); sCastAt.erase(g); }
+        sUpcast.erase(g); sCastAt.erase(g); sCastingAs.erase(g); }
 
     // ---------------------------------------------------------------- the warlock
     // Pact Magic: 1 slot at level 1, 2 from level 2; their level is 1, 2 at 3, 3 at 5, 4 at 7 - every spell goes off at it
     int PactLevel(Player* p)
     {
-        if (!IsClass(p, CLASS_DND_WARLOCK))
-            return 0;
-        int lvl = Level(p);
-        return lvl >= 7 ? 4 : (lvl >= 5 ? 3 : (lvl >= 3 ? 2 : 1));
+        int lvl = ClassLevel(p, CLASS_DND_WARLOCK);
+        return !lvl ? 0 : (lvl >= 7 ? 4 : (lvl >= 5 ? 3 : (lvl >= 3 ? 2 : 1)));
     }
-    int PactSlots(Player* p) { return IsClass(p, CLASS_DND_WARLOCK) ? (Level(p) >= 2 ? 2 : 1) : 0; }
+    int PactSlots(Player* p) { int lvl = ClassLevel(p, CLASS_DND_WARLOCK); return !lvl ? 0 : (lvl >= 2 ? 2 : 1); }
+    // every spell at the pact level: a warlock's own spells, or anything when Pact Magic is all the slots they have
+    static bool AtPactLevel(Player* p)
+    {
+        return IsClass(p, CLASS_DND_WARLOCK) && (CasterLevel(p) == 0 || CastingClass(p) == CLASS_DND_WARLOCK);
+    }
 
     static bool HasPick(Player* p, std::string const& want)
     {
@@ -626,7 +771,7 @@ namespace Dnd
         if (auto itr = sCastAt.find(p->GetGUID()); itr != sCastAt.end())
             if (auto at = itr->second.find(spellId); at != itr->second.end())
                 return std::max(spellLevel, at->second);
-        return IsClass(p, CLASS_DND_WARLOCK) ? std::max(spellLevel, PactLevel(p)) : spellLevel;
+        return AtPactLevel(p) ? std::max(spellLevel, PactLevel(p)) : spellLevel;
     }
 
     void NoteCastLevel(Player* p, uint32 spellId, int level) { sCastAt[p->GetGUID()][spellId] = level; }
@@ -636,7 +781,7 @@ namespace Dnd
         ActionInfo const* a = GetAction(spellId);
         if (!a || a->slotLevel < 1 || !p->HasSpell(spellId))
             return;
-        if (IsClass(p, CLASS_DND_WARLOCK) || level <= a->slotLevel || level > 9 || SlotsMax(p, level) <= 0)
+        if ((IsClass(p, CLASS_DND_WARLOCK) && CasterLevel(p) == 0) || level <= a->slotLevel || level > 9 || SlotsMax(p, level) <= 0)
         {
             SpendUpcast(p, spellId);             // its own level again
             return;
@@ -671,7 +816,10 @@ namespace Dnd
         if (spellId == SPELL_SPIRITUAL_WEAPON)
             if (Combatant* c = CombatantOf(p->GetGUID()); c && c->spiritWeapon)
                 return 0;                    // the weapon is already out: it strikes again for nothing
-        if (IsClass(p, CLASS_DND_WARLOCK))
+        if (spellId == SPELL_MAGIC_MISSILE)
+            if (Combatant* c = CombatantOf(p->GetGUID()); c && c->dartsLeft > 0)
+                return 0;                    // darts still to send from the one already cast
+        if (AtPactLevel(p) && (CasterLevel(p) == 0 || (SlotsLeft(p, PactLevel(p)) > 0 && spellLevel <= PactLevel(p))))
             return PactLevel(p);
         auto up = sUpcast.find(p->GetGUID());
         return up != sUpcast.end() && up->second.spell == spellId ? std::max(spellLevel, up->second.level) : spellLevel;

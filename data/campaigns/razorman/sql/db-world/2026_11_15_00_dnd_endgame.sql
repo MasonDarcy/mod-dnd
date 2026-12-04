@@ -41,19 +41,21 @@ CREATE TABLE `dnd_encounter_reward` (
   `money` INT UNSIGNED NOT NULL DEFAULT 0,
   `title` INT UNSIGNED NOT NULL DEFAULT 0,
   `cond` VARCHAR(128) NOT NULL DEFAULT '',
+  `spell` INT UNSIGNED NOT NULL DEFAULT 0,
   KEY `encounter_id` (`encounter_id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 INSERT INTO `dnd_encounter_reward` VALUES
-(312, 0, 0, 0, 185, 'story:cage_quiet'),
-(334, 0, 0, 0, 186, 'story:razormane_allied,story:bristleback_allied,story:durotar_razormane'),
-(336, 21524, 1, 2000, 0, ''),
-(337, 17723, 1, 2000, 0, ''),
-(339, 17721, 1, 3000, 0, ''),
-(341, 21525, 1, 3000, 0, ''),
-(341, 0, 0, 0, 184, 'story:tree_quiet'),
-(342, 17704, 1, 20000, 181, ''),
-(342, 0, 0, 0, 182, 'story:thrall_redeemed'),
-(342, 0, 0, 0, 183, 'story:thrall_beaten');
+(312, 0, 0, 0, 185, 'story:cage_quiet', 0),
+(312, 0, 0, 0, 0, 'story:mangletooth_freed', 202001),
+(334, 0, 0, 0, 186, 'story:razormane_allied,story:bristleback_allied,story:durotar_razormane', 0),
+(336, 21524, 1, 2000, 0, '', 0),
+(337, 17723, 1, 2000, 0, '', 0),
+(339, 17721, 1, 3000, 0, '', 0),
+(341, 21525, 1, 3000, 0, '', 0),
+(341, 0, 0, 0, 184, 'story:tree_quiet', 0),
+(342, 17704, 1, 20000, 181, '', 0),
+(342, 0, 0, 0, 182, 'story:thrall_redeemed', 0),
+(342, 0, 0, 0, 183, 'story:thrall_beaten', 0);
 
 -- portal keepers' destinations
 DROP TABLE IF EXISTS `dnd_portal`;
@@ -85,8 +87,9 @@ INSERT INTO `dnd_elixir` VALUES
 (11334, 9187),
 (17539, 13454),
 (7844, 6373);
-DELETE FROM `spell_script_names` WHERE `ScriptName` = 'spell_dnd_elixir';
+DELETE FROM `spell_script_names` WHERE `ScriptName` IN ('spell_dnd_elixir', 'spell_dnd_spirit_of_the_wind');
 INSERT INTO `spell_script_names` (`spell_id`, `ScriptName`) VALUES
+(202001, 'spell_dnd_spirit_of_the_wind'),
 (3593, 'spell_dnd_elixir'),
 (11348, 'spell_dnd_elixir'),
 (3164, 'spell_dnd_elixir'),

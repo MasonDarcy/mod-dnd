@@ -122,7 +122,14 @@ namespace Dnd
         return b;
     }
 
-    bool IsSubclass(Player* p, char const* name) { return StringEqualI(GetSheet(p).subclass, name); }
+    // (a subclass for each class with levels: "Evocation,Life")
+    bool IsSubclass(Player* p, char const* name)
+    {
+        for (std::string_view v : Acore::Tokenize(GetSheet(p).subclass, ',', false))
+            if (StringEqualI(std::string(v), name))
+                return true;
+        return false;
+    }
 
     // a feat taken at an ASI ("feat:Name[:Variant]") or the one every character starts with ("feat1:...")
     static std::string const* FeatPick(Player* p, char const* feat)
@@ -273,15 +280,15 @@ namespace Dnd
 
     int EvocationBonus(Player* p)
     {
-        return p && IsSubclass(p, "Evocation") && Level(p) >= 2 ? std::max(0, Mod(GetSheet(p).abil[INT])) : 0;
+        return p && IsSubclass(p, "Evocation") && ClassLevel(p, CLASS_WIZARD) >= 2 ? std::max(0, Mod(GetSheet(p).abil[INT])) : 0;
     }
 
     void RaiseArcaneWard(Player* p, int slotLevel)
     {
-        if (!IsSubclass(p, "Abjuration") || Level(p) < 2)
+        if (!IsSubclass(p, "Abjuration") || ClassLevel(p, CLASS_WIZARD) < 2)
             return;
         Sheet& s = GetSheet(p);
-        int max = 2 * Level(p) + Mod(s.abil[INT]);
+        int max = 2 * ClassLevel(p, CLASS_WIZARD) + Mod(s.abil[INT]);
         if (!s.wardMade)
         {
             s.wardMade = true;
@@ -310,8 +317,14 @@ namespace Dnd
     }
 
     // ------------------------------------------------------------------ the class tables
-    static int SubclassLevel(Player* p) { return ClassInfo(p)->subclassLevel; }
-    static std::vector<char const*> const& Subclasses(Player* p) { return ClassInfo(p)->subclasses; }
+    // the first class whose subclass is due and not yet chosen (CLASS_NONE: none)
+    static uint8 SubclassDue(Player* p)
+    {
+        for (auto const& [c, lvl] : ClassLevels(p))
+            if (lvl >= ClassInfo(c)->subclassLevel && SubclassOf(p, c).empty())
+                return c;
+        return CLASS_NONE;
+    }
 
     // the sorcerer's metamagic (two picks at 3): "meta:Quickened"
     static char const* const sMetamagic[] = { "Quickened", "Twinned", "Heightened", "Empowered" };
@@ -323,7 +336,7 @@ namespace Dnd
                 ++n;
         return n;
     }
-    static int MetaDue(Player* p) { return IsClass(p, CLASS_SORCERER) && Level(p) >= 3 ? 2 : 0; }
+    static int MetaDue(Player* p) { return ClassLevel(p, CLASS_SORCERER) >= 3 ? 2 : 0; }
 
     // the warlock's Eldritch Invocations (two at 2, three at 5: "inv:Agonizing Blast") and Pact Boon at 3 ("pact:Blade")
     static char const* const sInvocations[] = { "Agonizing Blast", "Searing Blast", "Armor of Shadows", "Fiendish Vigour",
@@ -339,15 +352,14 @@ namespace Dnd
     }
     static int InvocationsDue(Player* p)
     {
-        if (!IsClass(p, CLASS_DND_WARLOCK))
-            return 0;
-        return Level(p) >= 7 ? 4 : (Level(p) >= 5 ? 3 : (Level(p) >= 2 ? 2 : 0));
+        int lvl = ClassLevel(p, CLASS_DND_WARLOCK);
+        return lvl >= 7 ? 4 : (lvl >= 5 ? 3 : (lvl >= 2 ? 2 : 0));
     }
-    static int PactDue(Player* p) { return IsClass(p, CLASS_DND_WARLOCK) && Level(p) >= 3 ? 1 : 0; }
+    static int PactDue(Player* p) { return ClassLevel(p, CLASS_DND_WARLOCK) >= 3 ? 1 : 0; }
     // Thirsting Blade wants the Blade and level 5
     static bool InvocationAllowed(Player* p, char const* name)
     {
-        return std::string(name) != "Thirsting Blade" || (Level(p) >= 5 && HasPact(p, "Blade"));
+        return std::string(name) != "Thirsting Blade" || (ClassLevel(p, CLASS_DND_WARLOCK) >= 5 && HasPact(p, "Blade"));
     }
 
     bool HasMetamagic(Player* p, char const* name)
@@ -374,8 +386,10 @@ namespace Dnd
     // Ability Score Improvements due by now: 4 and 8 (every class), 6 (fighters)
     static int AsiDue(Player* p)
     {
-        int lvl = Level(p);
-        return (lvl >= 4 ? 1 : 0) + (IsFighter(p) && lvl >= 6 ? 1 : 0) + (lvl >= 8 ? 1 : 0);
+        int n = 0;
+        for (auto const& [c, lvl] : ClassLevels(p))
+            n += (lvl >= 4 ? 1 : 0) + (c == CLASS_FIGHTER && lvl >= 6 ? 1 : 0) + (lvl >= 8 ? 1 : 0);
+        return n;
     }
 
     static int AsiTaken(Player* p)
@@ -395,10 +409,34 @@ namespace Dnd
         return false;
     }
 
-    static std::string FeatureText(Player* p, int level)
+    // what a class's first level brings a character who takes it later (multiclassing): what 5e gives a newcomer
+    static std::string FirstLevelText(uint8 cls)
+    {
+        switch (cls)
+        {
+            case CLASS_FIGHTER:   return "Fighting Style|Second Wind - a Bonus Action heals 1d10 + your level|Martial weapons";
+            case CLASS_BARBARIAN: return "Rage - +2 melee damage and half damage from weapons|Unarmored Defense - 10 + DEX + CON|"
+                "Martial weapons";
+            case CLASS_DND_ROGUE: return "Sneak Attack 1d6|Expertise - Stealth and Sleight of Hand|Hide";
+            case CLASS_MONK:      return "Martial Arts - unarmed strikes d4, and one more as a Bonus Action|Unarmored Defense - "
+                "10 + DEX + WIS";
+            case CLASS_WIZARD:    return "Spellcasting (Intelligence) - the wizard's cantrips and 1st-level spells|Arcane Recovery";
+            case CLASS_DND_WARLOCK: return "Otherworldly Patron - choose Fiend, Great Old One or Archfey|Pact Magic (Charisma) - "
+                "Eldritch Blast and Hex; its slot comes back on a short rest";
+            case CLASS_BARD:      return "Spellcasting (Charisma) - Vicious Mockery, Healing Word, Sleep|Bardic Inspiration";
+            case CLASS_DND_DRUID: return "Spellcasting (Wisdom) - Produce Flame, Shillelagh, Entangle, Cure Wounds";
+            case CLASS_CLERIC:    return "Divine Domain - choose Life or Tempest|Spellcasting (Wisdom) - Sacred Flame, Bless, "
+                "Guiding Bolt, Cure Wounds";
+            default:              return "";
+        }
+    }
+
+    static std::string FeatureText(Player* p, uint8 cls, int level)
     {
         static char const* const asi = "Ability Score Improvement - +2 to an ability, or a feat";
-        switch (GetSheet(p).cls)
+        if (level == 1)
+            return FirstLevelText(cls);
+        switch (cls)
         {
             case CLASS_BARBARIAN:
                 switch (level)
@@ -526,7 +564,7 @@ namespace Dnd
             default:
                 break;
         }
-        if (IsFighter(p))
+        if (cls == CLASS_FIGHTER)
             switch (level)
             {
                 case 2: return "Action Surge - once per short rest, take one more action on your turn";
@@ -561,15 +599,19 @@ namespace Dnd
 
     void PushPendingChoices(Player* p)
     {
-        Sheet& s = GetSheet(p);
         if (!SubracesOf(p->getRace()).empty() && SubraceOf(p).empty())
             Send(p, "LP^subrace");
+        else if (ClassPending(p) > 0)
+        {
+            PushClassInfo(p);
+            Send(p, Acore::StringFormat("LP^class^{}", Level(p) - ClassPending(p) + 1));   // (the level it's for)
+        }
         else if (IsFighter(p) && !HasAnyStyle(p))
             Send(p, "LP^style");
         else if (!HasOriginFeat(p))
             Send(p, "LP^feat1");
-        else if (Level(p) >= SubclassLevel(p) && s.subclass.empty())
-            Send(p, "LP^subclass");
+        else if (uint8 due = SubclassDue(p))
+            Send(p, Acore::StringFormat("LP^subclass^{}", ClassInfo(due)->name));
         else if (PicksWith(p, "pact:") < PactDue(p))
             Send(p, "LP^pact");
         else if (PicksWith(p, "inv:") < InvocationsDue(p))
@@ -603,11 +645,52 @@ namespace Dnd
         return names;
     }
 
+    // a level gained before its class was chosen: what the character had, for the card the choice brings
+    struct LevelBase { uint32 maxHp = 0; std::vector<uint32> known; };
+    static std::unordered_map<ObjectGuid, LevelBase> sLevelBase;
+
+    static std::string SlotsText(Player* p)
+    {
+        std::string slots;
+        for (int l = 1; l <= 6; ++l)
+            if (SlotsMax(p, l) > 0)
+                slots += (slots.empty() ? "" : "  ") + Acore::StringFormat("L{}: {}", l, SlotsMax(p, l));
+        return slots;
+    }
+
+    // the class's text for the level, without what goes by the character's level (shown with it instead)
+    static std::string LevelCardText(Player* p, uint8 cls, int classLevel, int level)
+    {
+        std::string out;
+        std::string all = FeatureText(p, cls, classLevel);
+        for (std::string_view v : Acore::Tokenize(all, '|', false))
+            if (v != "Proficiency bonus +3" && v != "Cantrips now roll two dice")
+                out += (out.empty() ? "" : "|") + std::string(v);
+        if (level == 5)
+            out += std::string(out.empty() ? "" : "|") + "Proficiency bonus +3" + (IsCaster(p) ? "|Cantrips now roll two dice" : "");
+        return out;
+    }
+
     void OnLevelUp(Player* p, uint8 oldLevel)
     {
         int now = Level(p), before = std::clamp<int>(oldLevel, 1, MaxLevel());
         uint32 oldMax = p->GetMaxHealth();
         std::vector<uint32> known = KnownKit(p);
+        if (Test::IsBot(p->GetGUID()))
+            while (ClassPending(p) > 0)
+                GetSheet(p).track.push_back(GetSheet(p).cls);    // (the self-test's bots stay in their class)
+        if (now > before && ClassPending(p) > 0)
+        {
+            // which class the level goes to is the player's to say (LP^class); until then it counts as their first class's
+            sLevelBase.try_emplace(p->GetGUID(), LevelBase{ oldMax, known });
+            EnsureKit(p);
+            p->UpdateMaxHealth();
+            SaveSheet(p);
+            PushSheet(p);
+            Announce(p, Acore::StringFormat("{} has reached level {}.", p->GetName(), now));
+            PushPendingChoices(p);
+            return;
+        }
         EnsureKit(p);                        // learns what the new level unlocks and puts it on a bar
         std::string spells = NewlyLearned(p, known);
         p->UpdateMaxHealth();
@@ -620,16 +703,77 @@ namespace Dnd
             Announce(p, Acore::StringFormat("{} has reached level {}.", p->GetName(), now));
         if (now <= before)
             return;
-        std::string slots;
-        for (int l = 1; l <= 6; ++l)
-            if (SlotsMax(p, l) > 0)
-                slots += (slots.empty() ? "" : "  ") + Acore::StringFormat("L{}: {}", l, SlotsMax(p, l));
+        std::string slots = SlotsText(p);
         std::string features;
+        uint8 first = GetSheet(p).cls;
         for (int l = before + 1; l <= now; ++l)
-            if (!FeatureText(p, l).empty())
-                features += (features.empty() ? "" : "|") + FeatureText(p, l);
+        {
+            std::string text = LevelCardText(p, first, ClassLevel(p, first) - (now - l), l);
+            if (!text.empty())
+                features += (features.empty() ? "" : "|") + text;
+        }
         Log(p, Acore::StringFormat("|cffffd100Level {}!|r +{} HP. {}", now, std::max(0, gained), features));
-        Send(p, Acore::StringFormat("LU^{}^{}^{}^{}^{}^{}", now, std::max(0, gained), p->GetMaxHealth(), slots, spells, features));
+        Send(p, Acore::StringFormat("LU^{}^{}^{}^{}^{}^{}^{} {}", now, std::max(0, gained), p->GetMaxHealth(), slots, spells, features,
+            ClassInfo(first)->name, ClassLevel(p, first)));
+        PushPendingChoices(p);
+    }
+
+    // the Classes window (addon, N): what each class's levels brought, and what the next level in every class would
+    //   CF^<class>^<class level>^<features, |-separated>            for each level the character has, class by class
+    //   CN^<class>^<its next level>^<features>^<hit die>^<casting ability or "">^<subclasses, comma-separated>^<its subclass>
+    //   CE                                                           (the end)
+    void PushClassInfo(Player* p)
+    {
+        static char const* const abilities[] = { "Strength", "Dexterity", "Constitution", "Intelligence", "Wisdom", "Charisma" };
+        for (auto const& [c, lvl] : ClassLevels(p))
+            for (int l = 1; l <= lvl; ++l)
+                Send(p, Acore::StringFormat("CF^{}^{}^{}", ClassInfo(c)->name, l, FeatureText(p, c, l)));
+        for (uint8 c : PlayableClasses())
+        {
+            ClassDef const* d = ClassInfo(c);
+            std::string subs;
+            for (char const* n : d->subclasses)
+                subs += (subs.empty() ? "" : ",") + std::string(n);
+            int next = ClassLevel(p, c) + 1;
+            Send(p, Acore::StringFormat("CN^{}^{}^{}^{}^{}^{}^{}", d->name, next, next <= MaxLevel() ? FeatureText(p, c, next) : "",
+                d->hitDie, d->cast != ABILITY_COUNT ? abilities[d->cast] : "", subs, SubclassOf(p, c)));
+        }
+        Send(p, "CE");
+    }
+
+    // the class for the next level not yet given one: the card for that level comes now
+    static void PickClass(Player* p, std::string const& name)
+    {
+        uint8 cls = ClassByName(name);
+        if (cls == CLASS_NONE || ClassPending(p) <= 0)
+            return;
+        Sheet& s = GetSheet(p);
+        LevelBase base{ p->GetMaxHealth(), KnownKit(p) };
+        if (auto itr = sLevelBase.find(p->GetGUID()); itr != sLevelBase.end())
+            base = itr->second;
+        bool fresh = !IsClass(p, cls);
+        s.track.push_back(cls);
+        int level = int(s.track.size()) + 1, classLevel = ClassLevel(p, cls);
+        EnsureKit(p);
+        uint32 shownMax = p->GetMaxHealth();
+        p->UpdateMaxHealth();
+        if (p->GetMaxHealth() > shownMax)
+            p->SetHealth(p->GetHealth() + (p->GetMaxHealth() - shownMax));
+        else if (p->GetHealth() > p->GetMaxHealth())
+            p->SetHealth(p->GetMaxHealth());
+        int gained = int(p->GetMaxHealth()) - int(base.maxHp);
+        std::string spells = NewlyLearned(p, base.known);
+        if (ClassPending(p) > 0)
+            sLevelBase[p->GetGUID()] = LevelBase{ p->GetMaxHealth(), KnownKit(p) };   // (the next level's card starts here)
+        else
+            sLevelBase.erase(p->GetGUID());
+        std::string features = LevelCardText(p, cls, classLevel, level);
+        Log(p, Acore::StringFormat("|cffffd100Level {}: {} {}{}.|r +{} HP. {}", level, ClassInfo(cls)->name, classLevel,
+            fresh && cls != s.cls ? " (a new class)" : "", std::max(0, gained), features));
+        Send(p, Acore::StringFormat("LU^{}^{}^{}^{}^{}^{}^{} {}", level, std::max(0, gained), p->GetMaxHealth(), SlotsText(p), spells,
+            features, ClassInfo(cls)->name, classLevel));
+        SaveSheet(p);
+        PushSheet(p);
         PushPendingChoices(p);
     }
 
@@ -638,6 +782,14 @@ namespace Dnd
         Sheet& s = GetSheet(p);
         std::size_t sep = what.find('^');
         std::string kind = what.substr(0, sep), value = sep == std::string::npos ? "" : what.substr(sep + 1);
+        if (kind == "class")
+        {
+            if (!InCombat(p))
+                PickClass(p, value);
+            else
+                Error(p, "After the fight.");
+            return;
+        }
         std::vector<uint32> known = KnownKit(p);
         if (kind == "subrace" && SubraceOf(p).empty())
         {
@@ -657,14 +809,16 @@ namespace Dnd
                     Log(p, Acore::StringFormat("|cffffd100Fighting Style: {}.|r", name));
                 }
         }
-        else if (kind == "subclass" && Level(p) >= SubclassLevel(p) && s.subclass.empty())
+        else if (kind == "subclass")
         {
-            for (char const* name : Subclasses(p))
-                if (StringEqualI(value, name))
-                {
-                    s.subclass = name;
-                    Log(p, Acore::StringFormat("|cffffd100{}: {}.|r", IsFighter(p) ? "Martial Archetype" : "Subclass", name));
-                }
+            uint8 cls = SubclassClass(value);
+            if (cls != CLASS_NONE && ClassLevel(p, cls) >= ClassInfo(cls)->subclassLevel && SubclassOf(p, cls).empty())
+                for (char const* name : ClassInfo(cls)->subclasses)
+                    if (StringEqualI(value, name))
+                    {
+                        s.subclass += (s.subclass.empty() ? "" : ",") + std::string(name);
+                        Log(p, Acore::StringFormat("|cffffd100{}: {}.|r", cls == CLASS_FIGHTER ? "Martial Archetype" : "Subclass", name));
+                    }
         }
         else if (kind == "meta" && MetaTaken(p) < MetaDue(p))
         {
@@ -794,9 +948,71 @@ namespace Dnd
         }
         s.picks = keep;
         s.subclass.clear();
+        s.track.clear();
         s.wardHp = 0;
         s.wardMade = false;
         s.secondWindUsed = s.actionSurgeUsed = s.supUsed = 0;
         SaveSheet(p);
+    }
+
+    // ------------------------------------------------------------------ respec (Brother Marrow, for a fee)
+    // BG3's Withers: everything levelling chose is chosen again - the builder (abilities, background, skills) reopens, then
+    // each level from 2 up asks its class, then the subclasses, styles, feats, invocations and ASIs. What the world gave
+    // stays: skills a find taught, a trial's boons, the subrace. 50 gp a level.
+    uint32 RespecCost(Player* p) { return 5000u * uint32(Level(p)); }
+
+    bool Respec(Player* p, std::string& why)
+    {
+        if (InCombat(p))
+            why = "Not in the middle of a fight.";
+        else if (!p->IsAlive() || IsDowned(p))
+            why = "You'd best be breathing first.";
+        else if (InDialogue(p))
+            why = "Finish the conversation first.";
+        else if (!p->HasEnoughMoney(RespecCost(p)))
+            why = Acore::StringFormat("It costs {} gold and {} silver - you're short.", RespecCost(p) / 10000, RespecCost(p) / 100 % 100);
+        if (!why.empty())
+            return false;
+        p->ModifyMoney(-int32(RespecCost(p)));
+        if (WildShapeOf(p))
+            EndWildShape(p, "");
+        Sheet& s = GetSheet(p);
+        std::vector<std::string> keep;
+        for (std::string const& k : s.picks)
+            if (k.rfind("skill:", 0) == 0 || k.rfind("boon:", 0) == 0 || k.rfind("subrace:", 0) == 0)
+                keep.push_back(k);
+        s.picks = keep;
+        s.subclass.clear();
+        s.track.clear();
+        s.wardHp = 0;
+        s.wardMade = false;
+        // the scores go back to the last build's (or the class's suggestion), with the boons on top: the builder sets them again
+        std::array<int, ABILITY_COUNT> base = ClassInfo(s.cls)->abil;
+        std::vector<std::string_view> f = Acore::Tokenize(s.build, '^', true);
+        if (f.size() >= 3)
+        {
+            std::vector<std::string_view> sc = Acore::Tokenize(f[0], ',', false);
+            int plus2 = std::atoi(std::string(f[1]).c_str()), plus1 = std::atoi(std::string(f[2]).c_str());
+            if (sc.size() == ABILITY_COUNT)
+                for (int i = 0; i < ABILITY_COUNT; ++i)
+                    base[i] = std::atoi(std::string(sc[i]).c_str()) + (i == plus2 ? 2 : 0) + (i == plus1 ? 1 : 0);
+        }
+        for (int i = 0; i < ABILITY_COUNT; ++i)
+            s.abil[i] = std::min(20, base[i] + PickAbilityBonus(s, i));
+        s.created = false;
+        for (int l = 1; l < 10; ++l)
+            s.slotsUsed[l] = std::min(s.slotsUsed[l], std::max(0, SlotsMax(p, l)));
+        sLevelBase.erase(p->GetGUID());
+        EnsureKit(p);
+        p->UpdateMaxHealth();
+        if (p->GetHealth() > p->GetMaxHealth())
+            p->SetHealth(p->GetMaxHealth());
+        SaveSheet(p);
+        PushSheet(p);
+        PushSkills(p);
+        Log(p, "|cffffd100You set it all down - every choice your levels made - to choose again.|r Build yourself, then each "
+            "level asks its class.");
+        Send(p, "C^open");
+        return true;
     }
 }

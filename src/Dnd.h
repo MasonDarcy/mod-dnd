@@ -174,6 +174,8 @@ namespace Dnd
         SPELL_HOLD_PERSON       = 200124,
         SPELL_FIREBALL          = 200131,   // 3rd level
         SPELL_LIGHTNING_BOLT    = 200132,
+        SPELL_VIS_DART          = 201610,   // looks only: Magic Missile's 2nd and 3rd darts (Volley)
+        SPELL_VIS_RAY           = 201611,   // and Scorching Ray's 2nd and 3rd bolts
 
         SPELL_SECOND_WIND       = 200201,   // fighter
         SPELL_ACTION_SURGE      = 200202,
@@ -292,7 +294,11 @@ namespace Dnd
         std::vector<std::string> skills;     // every proficient skill (background + class picks)
         bool created = false;                // the player has made their build choices
         std::string build;                   // the builder's raw choices, to reopen it pre-filled
-        std::string subclass;                // Arcane Tradition from level 2: "Abjuration" / "Evocation" ("" = not chosen)
+        // the subclass of each class with levels (comma-separated, "Evocation,Life"; a class's is missing until chosen)
+        std::string subclass;
+        // multiclassing (BG3 rules: any class at any level-up): the class each level from 2 up was taken in. Shorter than
+        // the level: the levels past it are the first class's (cls) until the player picks (LP^class)
+        std::vector<uint8> track;
         std::vector<std::string> picks;      // level-4 choice: "asi:INT" (+2) or "feat:Alert" / "feat:Tough"; level 1: "feat1:Mobile"
         int wardHp = 0;                      // Abjuration's Arcane Ward (0 = down)
         bool wardMade = false;               // the ward has been raised since the last long rest
@@ -622,6 +628,8 @@ namespace Dnd
         bool divineUsed = false;             // Divine Strike (a cleric from 8): once a turn
         uint8 bonusExtra = 0;                // Fast Hands (Thief): a second Bonus Action
         bool stepJump = false;               // Step of the Wind: jumps doubled this turn
+        int dartsLeft = 0;                   // Magic Missile: darts still to send this turn (each recast is one, free)
+        ObjectGuid dartAt;                   // and where the last one went (End Turn sends the rest there)
         bool attackedLight = false;          // took the Attack action with a one-handed weapon (the off-hand may follow)
         ObjectGuid hexedBy;                  // Hex: the warlock whose attacks add 1d6 necrotic against it
         bool hexFree = false;                // (a warlock) the hexed creature died: Hex moves without a slot
@@ -756,8 +764,9 @@ namespace Dnd
     void TalkerAtRest(Creature* c);
     // downed (DndCombat.cpp): 0 HP in a fight knocks a player down instead of killing them. Death saves on their turns
     // (10+, three to be stable; three failures and they die; a natural 20 gets them up, a 1 counts twice); damage while
-    // down is a failure (two from close by). Help (an Action, next to them), healing or a thrown potion gets them up.
-    // A won fight leaves them down until someone does; a fight with nobody left standing kills them.
+    // down is a failure (two from close by). Help (an Action, next to them) makes them stable in a fight; healing or a
+    // thrown potion gets them up. A won fight leaves them down until someone helps them up (1 HP) or heals them; a fight
+    // with nobody left standing kills them.
     // fleeing (DndCombat.cpp): on your turn, with no living enemy within FLEE_RANGE of you, you can leave the fight. The
     // last one standing to flee ends it as an escape; a party fights on without you (walking near won't pull you back
     // in; casting at it will)
@@ -816,8 +825,19 @@ namespace Dnd
     void OnUnitDied(Unit* u);
     void OnPlayerLeft(Player* p);
     void OnPlayerMoved(Player* p, Position const& pos);
+    // the creatures whose reach a player leaves going from one spot to another swing at them (one reaction each);
+    // false if that put them down or killed them. Walking calls it; so does a Jump (Mason, 2026-12-03: jumping out
+    // of reach should provoke)
+    bool OpportunityAttacks(Player* p, Position const& from, Position const& to);
+    // Help on a downed ally in a fight: stable (no more death saves) but still down - a potion or healing gets them up
+    // (Mason, 2026-12-03). Out of a fight Help still gets them up with 1 HP
+    void Stabilize(Player* p, std::string const& by);
     void OnCreatureMoveDone(Creature* c);
     void PushEconomy(Player* p);
+    // Magic Missile in a fight, a dart at a time (Mason, 2026-12-03: "targetable at three unique targets or any
+    // combination", as BG3): the cast pays and sends the first; each recast that turn sends one more, free, at any
+    // target; End Turn sends what's left at the last one's target. Outside a fight, or from a wand or scroll, all at once
+    void FlushDarts(Player* p);
     void PushOrder(Encounter& e);
     void PushPositions(Encounter& e);
 
@@ -976,6 +996,7 @@ namespace Dnd
     void OnLevelUp(Player* p, uint8 oldLevel);
     void PushPendingChoices(Player* p);
     void HandlePick(Player* p, std::string const& what);
+    void PushClassInfo(Player* p);          // the Classes window's data (CF / CN / CE)
     void ClearLevelChoices(Player* p);
     bool HasFeat(Player* p, char const* feat);                  // "Resilient" matches any of its variants
     // subraces (DndLevels.cpp): chosen at level 1, before the starting feat ("pick^subrace^Hill Dwarf" -> "subrace:Hill Dwarf");
@@ -1011,7 +1032,24 @@ namespace Dnd
     ClassDef const* ClassInfo(uint8 cls);
     ClassDef const* ClassInfo(Player* p);
     uint8 DndClassForWow(uint8 wowClass);
-    bool IsClass(Player* p, uint8 cls);
+    bool IsClass(Player* p, uint8 cls);      // has levels in it (the first class always does)
+    // multiclassing (DndClasses.cpp)
+    int ClassLevel(Player* p, uint8 cls);    // the levels in a class (0: none)
+    std::vector<std::pair<uint8, int>> ClassLevels(Player* p);   // the classes with levels, the first class first
+    bool Multiclassed(Player* p);
+    int CasterLevel(Player* p);              // 5e's multiclass spellcaster level: the full casters' levels added up
+    int ClassSlotsMax(Player* p, uint8 cls, int spellLevel);     // the slots that class alone would have (what it knows)
+    int ClassPending(Player* p);             // levels gained whose class isn't chosen yet
+    std::vector<uint8> const& PlayableClasses();
+    uint8 ClassByName(std::string const& name);                // CLASS_NONE: no such class
+    std::string SubclassOf(Player* p, uint8 cls);              // "" until chosen
+    uint8 SubclassClass(std::string const& subclass);          // the class a subclass belongs to
+    uint8 CastingClass(Player* p);           // whose spellcasting ability the spell being cast uses (NoteCastingClass)
+    void NoteCastingClass(Player* p, uint32 spellId);
+    bool ClassGivesSpell(Player* p, uint8 cls, uint32 spellId);   // that class's own list has it (DndSpells.cpp)
+    int ExtraAttacks(Player* p);             // Extra Attack: 1 from level 5 of a martial class (they don't stack)
+    uint32 RespecCost(Player* p);            // copper
+    bool Respec(Player* p, std::string& why);  // back to level 1's choices, every level's class and pick to choose again
     bool IsCaster(Player* p);
     int UnarmoredBase(Player* p);            // Unarmored Defense / Draconic Resilience (0: none)
     float ClassSpeedBonus(Player* p);

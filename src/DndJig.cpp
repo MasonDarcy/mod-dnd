@@ -155,6 +155,7 @@ namespace Dnd
                     for (uint8 c : Classes())
                     {
                         s.cls = c;
+                        s.track.assign(JIG_LEVEL - 1, c);   // every level in that class (no multiclass split)
                         std::vector<std::string> subs;
                         if (pass == 0)
                             subs.push_back("");
@@ -314,6 +315,7 @@ namespace Dnd
             if (e.cls)
             {
                 s.cls = e.cls;
+                s.track.assign(std::max<int>(0, int(p->GetLevel()) - 1), e.cls);
                 s.subclass = e.sub;
                 s.abil = ClassInfo(e.cls)->abil;
                 s.picks.clear();
@@ -422,6 +424,11 @@ namespace Dnd
             j.button0 = ab->GetAction() | (uint32(ab->GetType()) << 24);
         if (p->GetLevel() != JIG_LEVEL)
             p->GiveLevel(JIG_LEVEL);
+        {
+            Sheet& s = GetSheet(p);              // the jig's levels go to the class you are: no class choices here
+            if (s.track.size() < std::size_t(JIG_LEVEL - 1))
+                s.track.resize(JIG_LEVEL - 1, s.cls);
+        }
         j.entries = BuildEntries(p);
         for (uint32 item : KIT)
             Give(p, j, item, 1);
