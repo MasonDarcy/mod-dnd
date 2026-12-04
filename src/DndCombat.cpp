@@ -222,9 +222,9 @@ namespace Dnd
             Send(p, "E^0");
             return;
         }
-        Send(p, Acore::StringFormat("E^1^{}^{}^{}^{}^{:.1f}^{:.1f}", IsTurnOf(p) ? 1 : 0,
+        Send(p, Acore::StringFormat("E^1^{}^{}^{}^{}^{:.1f}^{:.1f}^{}", IsTurnOf(p) ? 1 : 0,
             (!c->actionUsed || c->extraAttacks > 0 || (c->gwmReady && !c->bonusUsed)) ? 1 : 0, (!c->bonusUsed || c->bonusExtra) ? 1 : 0,
-            c->reactionUsed ? 0 : 1, c->moved, c->moveMax));
+            c->reactionUsed ? 0 : 1, c->moved, c->moveMax, c->dartsLeft));
     }
 
     // ------------------------------------------------------------------ what you can see
@@ -763,7 +763,7 @@ namespace Dnd
     int InitiativeBonus(Player* p)
     {
         return AbilityMod(p, DEX) + (HasFeat(p, "Alert") ? 5 : 0) + ItemInitiative(p) +
-            (IsClass(p, CLASS_BARD) && Level(p) >= 2 ? Prof(Level(p)) / 2 : 0);
+            (ClassLevel(p, CLASS_BARD) >= 2 ? Prof(Level(p)) / 2 : 0);
     }
 
     static Combatant MakeCombatant(Unit* u, std::string& rollText)
@@ -1932,6 +1932,7 @@ namespace Dnd
         c.attackedUnarmed = false;
         c.attackedLight = false;
         c.stepJump = false;
+        c.dartsLeft = 0;
         if (c.player)
             if (Player* jp = u->ToPlayer(); jp && InJig(jp))
                 JigRefill(jp);                   // the spell jig: every turn starts with everything back
@@ -2292,6 +2293,9 @@ namespace Dnd
             return;
         if (Player* p = u->ToPlayer())
         {
+            FlushDarts(p);                       // Magic Missile's darts not yet sent: at the last one's target
+            if (EncounterOf(u->GetGUID()) != e || e->phase == Encounter::PHASE_DONE || e->Current() != c)
+                return;                          // (they ended the fight)
             SetRooted(p, true);
             Broadcast(*e, Acore::StringFormat("{} ends their turn.", c->name));
         }
@@ -2492,8 +2496,8 @@ namespace Dnd
         p->SetHealth(1);
         DownedLook(p, true);
         SetRooted(p, true);
-        Broadcast(*e, Acore::StringFormat("|cffff4040{} is knocked down!|r Death saves on their turns - Help them up (an Action, "
-            "next to them), heal them, or throw them a potion.", c->name));
+        Broadcast(*e, Acore::StringFormat("|cffff4040{} is knocked down!|r Death saves on their turns - Help steadies them (an "
+            "Action, next to them); healing or a thrown potion gets them up.", c->name));
         Send(p, "V^KNOCKED DOWN");
         PushSheet(p);
         bool wasCurrent = e->Current() == c;
@@ -2505,6 +2509,20 @@ namespace Dnd
             e->phase = Encounter::PHASE_NEXT;
             e->timer = 1000;
         }
+    }
+
+    void Stabilize(Player* p, std::string const& by)
+    {
+        Encounter* e = p ? EncounterOf(p->GetGUID()) : nullptr;
+        Combatant* c = e ? e->Find(p->GetGUID()) : nullptr;
+        if (!c || !c->downed || c->stable)
+            return;
+        c->stable = true;
+        c->saveOk = c->saveFail = 0;
+        Broadcast(*e, Acore::StringFormat("{} steadies {}: |cffffd100stable|r - still down, but no longer dying. Healing or a "
+            "potion gets them up.", by, c->name));
+        PushOrder(*e);
+        PushSheet(p);
     }
 
     void GetUp(Player* p, int hp, std::string const& how)
@@ -2687,6 +2705,37 @@ namespace Dnd
         return 1.f;
     }
 
+    bool OpportunityAttacks(Player* p, Position const& from, Position const& to)
+    {
+        Encounter* e = EncounterOf(p->GetGUID());
+        Combatant* c = e ? e->Find(p->GetGUID()) : nullptr;
+        if (!c || c->disengaged)
+            return true;
+        for (Combatant& o : e->order)
+        {
+            if (o.player || !o.alive || o.gone || o.reactionUsed || o.noReaction || o.prone)
+                continue;
+            // Mobile: whoever you attacked in melee this turn doesn't get to swing as you leave
+            if (std::find(c->meleeAttacked.begin(), c->meleeAttacked.end(), o.guid) != c->meleeAttacked.end() &&
+                HasFeat(p, "Mobile"))
+                continue;
+            Unit* ou = e->GetUnit(o);
+            Creature* cr = ou ? ou->ToCreature() : nullptr;
+            if (!cr || !cr->IsAlive() || !StatsOrDefault(cr).melee.valid())
+                continue;
+            float range = MeleeRange(cr, p);
+            if (cr->GetExactDist(&from) <= range && cr->GetExactDist(&to) > range)
+            {
+                o.reactionUsed = true;
+                Broadcast(*e, Acore::StringFormat("|cffff8000{} makes an Opportunity Attack against {}!|r", o.name, c->name));
+                CreatureAttack(cr, p, false, true);
+                if (!p->IsAlive() || IsDowned(p))
+                    return false;
+            }
+        }
+        return true;
+    }
+
     void OnPlayerMoved(Player* p, Position const& pos)
     {
         Encounter* e = EncounterOf(p->GetGUID());
@@ -2735,35 +2784,12 @@ namespace Dnd
         }
 
         // opportunity attacks against the mover
-        if (!c->disengaged)
-        {
-            for (Combatant& o : e->order)
-            {
-                if (o.player || !o.alive || o.gone || o.reactionUsed || o.noReaction || o.prone)
-                    continue;
-                // Mobile: whoever you attacked in melee this turn doesn't get to swing as you leave
-                if (std::find(c->meleeAttacked.begin(), c->meleeAttacked.end(), o.guid) != c->meleeAttacked.end() &&
-                    HasFeat(p, "Mobile"))
-                    continue;
-                Unit* ou = e->GetUnit(o);
-                Creature* cr = ou ? ou->ToCreature() : nullptr;
-                if (!cr || !cr->IsAlive() || !StatsOrDefault(cr).melee.valid())
-                    continue;
-                float range = MeleeRange(cr, p);
-                if (cr->GetExactDist(&c->lastPos) <= range && cr->GetExactDist(&pos) > range)
-                {
-                    o.reactionUsed = true;
-                    Broadcast(*e, Acore::StringFormat("|cffff8000{} makes an Opportunity Attack against {}!|r", o.name, c->name));
-                    CreatureAttack(cr, p, false, true);
-                    if (!p->IsAlive())
-                        return;
-                }
-            }
-        }
+        if (!OpportunityAttacks(p, c->lastPos, pos))
+            return;
 
         bool hadMovement = c->moved < c->moveMax;
         // Mobile: after a Dash, difficult terrain costs nothing extra
-        bool stride = IsSubclass(p, "Land") && Level(p) >= 6;     // Land's Stride
+        bool stride = IsSubclass(p, "Land") && ClassLevel(p, CLASS_DND_DRUID) >= 6;     // Land's Stride
         c->moved += dist * ((c->dashed && HasFeat(p, "Mobile")) || stride ? 1.f : AreaMultiplier(*e, pos));
         c->lastPos = pos;
         if (c->moved >= c->moveMax && hadMovement)

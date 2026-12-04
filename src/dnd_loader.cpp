@@ -89,6 +89,10 @@ namespace Dnd
             if (sep != std::string::npos)
                 ArmUpcast(p, uint32(std::strtoul(msg.c_str() + 7, nullptr, 10)), std::atoi(msg.c_str() + sep + 1));
         }
+        else if (msg == "classinfo")
+            PushClassInfo(p);
+        else if (msg == "pending")
+            PushPendingChoices(p);    // (the Classes window: "choose now")
         else if (msg == "throwlist")
             PushThrowables(p);
         else if (msg.rfind("throw^", 0) == 0)
@@ -1000,21 +1004,30 @@ public:
                     RaiseCost(other) / 100), GOSSIP_SENDER_MAIN, GOSSIP_ACTION_INFO_DEF + other->GetGUID().GetCounter());
                 ++n;
             }
-        if (!n)
-        {
-            CloseGossipMenuFor(player);
-            creature->HandleEmoteCommand(EMOTE_ONESHOT_TALK);
-            Dnd::Log(player, "|cffc8b890Brother Marrow: \"Nobody needs me today. Come back when one of your friends has had a "
-                "worse day than you.\"|r");
-            return true;
-        }
+        // a respec (BG3's Withers): every choice the levels made, set down to make again - the client asks first, with the price
+        uint32 fee = RespecCost(player);
+        AddGossipItemFor(player, GOSSIP_ICON_TRAINER, Acore::StringFormat("Unmake me - I want to choose again. ({} gold {} silver)",
+            fee / 10000, fee / 100 % 100), GOSSIP_SENDER_MAIN + 1, GOSSIP_ACTION_INFO_DEF,
+            "Brother Marrow will undo every choice your levels made - abilities, classes, subclasses, feats - for you to make "
+            "again. What the world taught you stays.", fee, false);
         SendGossipMenuFor(player, DEFAULT_GOSSIP_MESSAGE, creature->GetGUID());
         return true;
     }
 
-    bool OnGossipSelect(Player* player, Creature* creature, uint32 /*sender*/, uint32 action) override
+    bool OnGossipSelect(Player* player, Creature* creature, uint32 sender, uint32 action) override
     {
         CloseGossipMenuFor(player);
+        if (sender == GOSSIP_SENDER_MAIN + 1)
+        {
+            std::string why;
+            creature->HandleEmoteCommand(EMOTE_ONESHOT_TALK);
+            if (!Respec(player, why))
+                Dnd::Log(player, "|cffc8b890Brother Marrow: \"Not now. " + why + "\"|r");
+            else
+                Dnd::Log(player, "|cffc8b890Brother Marrow: \"Bones remember, but they can be persuaded. There - who are you "
+                    "this time?\"|r");
+            return true;
+        }
         Player* dead = ObjectAccessor::FindPlayerByLowGUID(action - GOSSIP_ACTION_INFO_DEF);
         if (!dead || dead->IsAlive())
         {

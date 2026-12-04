@@ -176,7 +176,7 @@ namespace Dnd
         s.guid = p->GetGUID();
         s.loaded = true;
         QueryResult r = CharacterDatabase.Query("SELECT class, str, dex, con, intel, wis, cha, slots_used, temp_hp, short_rests_used, "
-            "arcane_recovery_used, background, skills, created, build, subclass, picks, ward_hp, ward_made, res FROM dnd_character "
+            "arcane_recovery_used, background, skills, created, build, subclass, picks, ward_hp, ward_made, res, classes FROM dnd_character "
             "WHERE guid = {}", p->GetGUID().GetCounter());
         // the D&D class follows the WoW class chosen at character creation (DndClasses.cpp: Mage = Wizard, Warrior =
         // Fighter, Shaman = Barbarian, Rogue = Rogue, Druid = Monk, Warlock = Sorcerer)
@@ -188,6 +188,7 @@ namespace Dnd
             static char const* const bgs[] = { "", "", "Soldier", "Outlander", "Criminal", "Acolyte", "Charlatan", "Charlatan",
                 "Entertainer", "Outlander", "Acolyte" };
             s.background = cls < 11 ? bgs[cls] : "";
+            s.track.assign(std::max(0, Level(p) - 1), cls);   // (made past level 1 - a GM's, a bot: all the first class)
             SaveSheet(p);
             return;
         }
@@ -229,13 +230,29 @@ namespace Dnd
         for (std::size_t k = 0; k < 13; ++k)
             *more[k] = rv.size() > 3 + k ? std::atoi(std::string(rv[3 + k]).c_str()) : 0;
         s.heroic = rv.size() > 16 ? std::atoi(std::string(rv[16]).c_str()) : 0;
+        // the class each level from 2 up was taken in: "=1,1,7" ("=" alone: none chosen yet). '' is a character from
+        // before multiclassing: every level they have is their first class's, already settled
+        std::string track = f[20].Get<std::string>();
+        s.track.clear();
+        if (track.empty())
+            s.track.assign(std::max(0, Level(p) - 1), cls);
+        else
+            for (std::string_view v : Acore::Tokenize(std::string_view(track).substr(1), ',', false))
+                if (uint8 c = uint8(std::atoi(std::string(v).c_str())); ClassInfo(c)->id == c)
+                    s.track.push_back(c);
         if (s.cls != cls)
         {
             // the class under them changed (the Priest slot was the sorcerer's): what belonged to the old class goes, and they
             // choose again
-            std::vector<char const*> const& subs = ClassInfo(cls)->subclasses;
-            if (!s.subclass.empty() && std::none_of(subs.begin(), subs.end(), [&](char const* n) { return s.subclass == n; }))
-                s.subclass.clear();
+            uint8 old = s.cls;
+            for (uint8& c : s.track)
+                if (c == old)
+                    c = cls;
+            std::string subs;
+            for (std::string_view v : Acore::Tokenize(s.subclass, ',', false))
+                if (SubclassClass(std::string(v)) != old)
+                    subs += (subs.empty() ? "" : ",") + std::string(v);
+            s.subclass = subs;
             s.picks.erase(std::remove_if(s.picks.begin(), s.picks.end(), [](std::string const& k)
                 { return k.rfind("meta:", 0) == 0; }), s.picks.end());
         }
@@ -257,14 +274,17 @@ namespace Dnd
         std::string picks;
         for (std::string const& k : s.picks)
             picks += (picks.empty() ? "" : ",") + k;
+        std::string track = "=";
+        for (std::size_t i = 0; i < s.track.size(); ++i)
+            track += (i ? "," : "") + std::to_string(s.track[i]);
         CharacterDatabase.Execute("REPLACE INTO dnd_character (guid, class, str, dex, con, intel, wis, cha, slots_used, temp_hp, "
-            "short_rests_used, arcane_recovery_used, background, skills, created, build, subclass, picks, ward_hp, ward_made, res) VALUES "
-            "({}, {}, {}, {}, {}, {}, {}, {}, '{}', {}, {}, {}, '{}', '{}', {}, '{}', '{}', '{}', {}, {}, '{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}')",
+            "short_rests_used, arcane_recovery_used, background, skills, created, build, subclass, picks, ward_hp, ward_made, res, classes) VALUES "
+            "({}, {}, {}, {}, {}, {}, {}, {}, '{}', {}, {}, {}, '{}', '{}', {}, '{}', '{}', '{}', {}, {}, '{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}', '{}')",
             p->GetGUID().GetCounter(), s.cls, s.abil[STR], s.abil[DEX], s.abil[CON], s.abil[INT], s.abil[WIS], s.abil[CHA], used,
             OwnTempHp(p), s.shortRestsUsed, s.arcaneRecoveryUsed ? 1 : 0, s.background, skills, s.created ? 1 : 0, s.build,
             s.subclass, picks, s.wardHp, s.wardMade ? 1 : 0, s.secondWindUsed, s.actionSurgeUsed, s.supUsed, s.rageUsed, s.kiUsed,
             s.spUsed, s.tidesUsed, s.wholenessUsed, s.patronUsed, s.patron6Used, s.agathys, s.inspirationUsed, s.wildShapeUsed,
-            s.naturalRecoveryUsed, s.channelUsed, s.wrathUsed, s.heroic);
+            s.naturalRecoveryUsed, s.channelUsed, s.wrathUsed, s.heroic, track);
     }
 
     void GrantHeroic(Player* p, std::string const& why)
@@ -305,10 +325,13 @@ namespace Dnd
     int MaxHp(Player* p)
     {
         Sheet& s = GetSheet(p);
-        int hitDie = ClassInfo(s.cls)->hitDie;          // barbarian d12, fighter d10, rogue and monk d8, wizard and sorcerer d6
         int con = Mod(s.abil[CON]);
         int lvl = Level(p);
-        int hp = hitDie + con + (lvl - 1) * (hitDie / 2 + 1 + con);
+        // the first class's die in full at level 1, then the average (rounded up) of each later level's own class die:
+        // barbarian d12, fighter d10, rogue, monk, warlock, bard, druid and cleric d8, wizard d6
+        int hp = ClassInfo(s.cls)->hitDie + con;
+        for (int i = 0; i < lvl - 1; ++i)
+            hp += ClassInfo(i < int(s.track.size()) ? s.track[i] : s.cls)->hitDie / 2 + 1 + con;
         if (HasFeat(p, "Tough"))
             hp += 2 * lvl;                                // Tough: +2 HP per level
         if (IsSubrace(p, "Hill Dwarf"))
@@ -333,9 +356,9 @@ namespace Dnd
 
     int SlotsMax(Player* p, int spellLevel)
     {
-        if (IsClass(p, CLASS_DND_WARLOCK))
-            return spellLevel == PactLevel(p) ? PactSlots(p) : 0;     // Pact Magic: all at one level
-        return IsCaster(p) ? SlotsMaxAt(Level(p), spellLevel) : 0;
+        int pact = spellLevel == PactLevel(p) ? PactSlots(p) : 0;   // Pact Magic: all at one level
+        int caster = CasterLevel(p);                  // the full casters' levels together (5e's multiclass table)
+        return pact + (caster > 0 ? SlotsMaxAt(caster, spellLevel) : 0);
     }
 
     int SlotsLeft(Player* p, int spellLevel)
@@ -382,7 +405,7 @@ namespace Dnd
             d *= 3.f;
         if (HasFeat(p, "Athlete"))
             d *= 1.5f;                       // Athlete: jump distance +50%
-        if (IsSubclass(p, "Thief") && Level(p) >= 3)
+        if (IsSubclass(p, "Thief") && ClassLevel(p, CLASS_DND_ROGUE) >= 3)
             d += float(std::max(0, Mod(GetSheet(p).abil[DEX])));   // Second-Story Work: a metre more for each point of DEX
         d *= WeatherJump(p);                 // a gale at your back
         if (Combatant* c = CombatantOf(p->GetGUID()))
@@ -420,7 +443,7 @@ namespace Dnd
     {
         if (ScrollNumbers const* sc = ScrollOf(p))
             return sc->mod;
-        ClassDef const* c = ClassInfo(p);
+        ClassDef const* c = ClassInfo(CastingClass(p));
         return c->cast != ABILITY_COUNT ? Mod(GetSheet(p).abil[c->cast]) : 0;
     }
 
@@ -428,7 +451,7 @@ namespace Dnd
     {
         if (ScrollNumbers const* sc = ScrollOf(p))
             return sc->dc;
-        ClassDef const* c = ClassInfo(p);
+        ClassDef const* c = ClassInfo(CastingClass(p));
         if (c->cast != ABILITY_COUNT)
             return 8 + Prof(Level(p)) + Mod(GetSheet(p).abil[c->cast]);
         return IsClass(p, CLASS_MONK) ? KiDC(p) : ManeuverDC(p);
@@ -437,16 +460,16 @@ namespace Dnd
     {
         if (ScrollNumbers const* sc = ScrollOf(p))
             return sc->atk;
-        ClassDef const* c = ClassInfo(p);
+        ClassDef const* c = ClassInfo(CastingClass(p));
         return Prof(Level(p)) + (c->cast != ABILITY_COUNT ? Mod(GetSheet(p).abil[c->cast]) : MartialMod(p));
     }
-    bool IsFighter(Player* p) { return p && GetSheet(p).cls == CLASS_FIGHTER; }
+    bool IsFighter(Player* p) { return IsClass(p, CLASS_FIGHTER); }
     char const* ClassName(Player* p) { return ClassInfo(p)->name; }
     int ManeuverDC(Player* p) { return 8 + Prof(Level(p)) + MartialMod(p); }
     // Battle Master: 4 dice from level 3; Martial Adept: one more (or one, for anyone else)
     int SuperiorityMax(Player* p)
     {
-        int n = IsFighter(p) && Level(p) >= 3 && IsSubclass(p, "Battle Master") ? 4 : 0;
+        int n = ClassLevel(p, CLASS_FIGHTER) >= 3 && IsSubclass(p, "Battle Master") ? 4 : 0;
         return n + (HasFeat(p, "Martial Adept") ? 1 : 0);
     }
 
@@ -1051,7 +1074,7 @@ namespace Dnd
             if (p->getRace() == RACE_DWARF && poison)
                 return true;
             // Danger Sense (barbarian 2): DEX saves; a raging barbarian's STR saves
-            if (IsClass(p, CLASS_BARBARIAN) && ((a == DEX && Level(p) >= 2) || (a == STR && CombatantOf(p->GetGUID()) &&
+            if (IsClass(p, CLASS_BARBARIAN) && ((a == DEX && ClassLevel(p, CLASS_BARBARIAN) >= 2) || (a == STR && CombatantOf(p->GetGUID()) &&
                 CombatantOf(p->GetGUID())->raging)))
                 return true;
         }
@@ -1551,10 +1574,10 @@ namespace Dnd
         for (int i = 1; i <= 6; ++i)
             slots += Acore::StringFormat("^{}^{}", SlotsLeft(p, i), SlotsMax(p, i));
         std::string res;
-        if (s.cls == CLASS_FIGHTER)
+        if (IsClass(p, CLASS_FIGHTER))
         {
             res = Acore::StringFormat("Second Wind:{}:1", std::max(0, 1 - s.secondWindUsed));
-            if (lvl >= 2)
+            if (ClassLevel(p, CLASS_FIGHTER) >= 2)
                 res += Acore::StringFormat(",Action Surge:{}:1", std::max(0, 1 - s.actionSurgeUsed));
         }
         if (SuperiorityMax(p) > 0)
@@ -1570,18 +1593,18 @@ namespace Dnd
         add("Sorcery", SorceryMax(p) - s.spUsed, SorceryMax(p));
         if (IsSubclass(p, "Wild Magic"))
             add("Tides of Chaos", 1 - s.tidesUsed, 1);
-        if (IsSubclass(p, "Open Hand") && lvl >= 6)
+        if (IsSubclass(p, "Open Hand") && ClassLevel(p, CLASS_MONK) >= 6)
             add("Wholeness of Body", 1 - s.wholenessUsed, 1);
         add("Inspiration", s.heroic, s.heroic);         // (a scene read right: shown while held)
         add("Bardic Inspiration", InspirationMax(p) - s.inspirationUsed, InspirationMax(p));
         add("Channel Divinity", ChannelMax(p) - s.channelUsed, ChannelMax(p));
         add("Wrath of the Storm", WrathMax(p) - s.wrathUsed, WrathMax(p));
         add("Wild Shape", WildShapeMax(p) - s.wildShapeUsed, WildShapeMax(p));
-        if (s.cls == CLASS_DND_WARLOCK)
+        if (IsClass(p, CLASS_DND_WARLOCK))
         {
             if (IsSubclass(p, "Archfey"))
                 add("Fey Presence", 1 - s.patronUsed, 1);
-            if (lvl >= 6)
+            if (ClassLevel(p, CLASS_DND_WARLOCK) >= 6)
                 add(IsSubclass(p, "Fiend") ? "Dark One's Own Luck" : (IsSubclass(p, "Archfey") ? "Misty Escape" : "Entropic Ward"),
                     1 - s.patron6Used, 1);
         }
@@ -1603,6 +1626,14 @@ namespace Dnd
                 r += (r.empty() ? "" : ",") + k; return r; }(), res) +
             // Wild Shape: the beast and its whole pool (its hit points left are the temporary ones): the HUD shows the beast
             [&] { BeastForm const* f = WildShapeOf(p); return f ? Acore::StringFormat("^{}:{}", f->name, f->hp) : std::string("^"); }());
+        std::string split;
+        for (auto const& [c, n] : ClassLevels(p))
+            split += Acore::StringFormat("{}{}:{}:{}", split.empty() ? "" : ";", ClassInfo(c)->name, n, SubclassOf(p, c));
+        // ...and each level's class, 1 up ("?" for a level whose class is still to choose)
+        std::string levels = ClassInfo(s.cls)->name;
+        for (int i = 0; i < lvl - 1; ++i)
+            levels += std::string(",") + (i < int(s.track.size()) ? ClassInfo(s.track[i])->name : "?");
+        Send(p, Acore::StringFormat("CL^{}^{}^{}^{}", ClassPending(p), split, RespecCost(p), levels));
         SendSaves(p);
     }
 
@@ -1630,7 +1661,7 @@ namespace Dnd
             note(0, "adv. vs poison (Dwarven Resilience)");
         if (IsClass(p, CLASS_BARBARIAN))
         {
-            if (Level(p) >= 2)
+            if (ClassLevel(p, CLASS_BARBARIAN) >= 2)
                 note(DEX + 1, "adv. (Danger Sense)");
             note(STR + 1, "adv. while raging");
         }

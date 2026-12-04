@@ -31,6 +31,7 @@
 #include "StringFormat.h"
 #include "Random.h"
 #include <cmath>
+#include <deque>
 
 namespace Dnd
 {
@@ -273,11 +274,11 @@ namespace Dnd
     // an Action spell a Bonus Action
     Cost CostFor(Player* p, uint32 id, Cost base)
     {
-        if (id == SPELL_HIDE && IsClass(p, CLASS_DND_ROGUE) && Level(p) >= 2)
+        if (id == SPELL_HIDE && ClassLevel(p, CLASS_DND_ROGUE) >= 2)
             return COST_BONUS;
         if (GetBeastForm(id) && IsSubclass(p, "Moon"))
             return COST_BONUS;               // Combat Wild Shape
-        if (IsGrenade(id) && IsSubclass(p, "Thief") && Level(p) >= 3)
+        if (IsGrenade(id) && IsSubclass(p, "Thief") && ClassLevel(p, CLASS_DND_ROGUE) >= 3)
             return COST_BONUS;               // Fast Hands: using an object (a flask thrown) is a Bonus Action
         if (base == COST_ACTION && IsSpellAction(id) && (MetaArmed(p, "quicken") || CastHas(p, id, "quicken")))
             return COST_BONUS;
@@ -764,7 +765,7 @@ namespace Dnd
                 {
                     // Cutting Words (College of Lore): a bard nearby spends a die and their reaction to spoil the blow
                     Player* bard = bc.player && !bc.gone && bc.alive && !bc.downed && !bc.reactionUsed ? ObjectAccessor::FindPlayer(bc.guid) : nullptr;
-                    if (!bard || !IsSubclass(bard, "Lore") || Level(bard) < 3 || GetSheet(bard).inspirationUsed >= InspirationMax(bard) ||
+                    if (!bard || !IsSubclass(bard, "Lore") || ClassLevel(bard, CLASS_BARD) < 3 || GetSheet(bard).inspirationUsed >= InspirationMax(bard) ||
                         bard->GetExactDist(target) > 18.f || r.total - ac >= InspirationDie(bard))
                         continue;
                     int cut = D(InspirationDie(bard));
@@ -893,7 +894,7 @@ namespace Dnd
                 target->HandleEmoteCommand(EMOTE_ONESHOT_DODGE);
             Player* caster = attacker->ToPlayer();
             ActionInfo const* a = spell ? GetAction(spell->Id) : nullptr;
-            if (caster && a && a->slotLevel == 0 && IsSubclass(caster, "Evocation") && Level(caster) >= 6)
+            if (caster && a && a->slotLevel == 0 && IsSubclass(caster, "Evocation") && ClassLevel(caster, CLASS_WIZARD) >= 6)
             {
                 std::string pd;
                 int half = dice.Roll(false, pd) / 2;
@@ -954,7 +955,7 @@ namespace Dnd
         bool found = false;
         p->GetMap()->DoForAllPlayers([&](Player* o)
         {
-            if (!found && IsClass(o, CLASS_BARD) && Level(o) >= 6 && o->IsAlive() && !IsDowned(o) && o->GetExactDist(p) <= 9.f)
+            if (!found && ClassLevel(o, CLASS_BARD) >= 6 && o->IsAlive() && !IsDowned(o) && o->GetExactDist(p) <= 9.f)
                 found = true;
         });
         return found;
@@ -1310,6 +1311,14 @@ namespace Dnd
         }
     }
 
+    static bool AnyClassProficient(Player* p, uint32 sub)
+    {
+        for (auto const& [c, lvl] : ClassLevels(p))
+            if (ClassProficient(c, sub))
+                return true;
+        return false;
+    }
+
     // a monk: unarmed strikes and monk weapons use the better of STR and DEX, and the Martial Arts die if it's bigger
     static void MartialArts(Player* p, WeaponInfo& w, uint32 sub)
     {
@@ -1377,7 +1386,7 @@ namespace Dnd
             case ITEM_SUBCLASS_WEAPON_SPEAR:    w.type = DMG_PIERCING; break;
             default:                            w.type = DMG_BLUDGEONING; break;
         }
-        w.proficient = ClassProficient(GetSheet(p).cls, t->SubClass);
+        w.proficient = AnyClassProficient(p, t->SubClass);
         if (RacialWeapon(p, t->SubClass))
             w.proficient = true;             // Dwarven Combat Training (axes, hammers), Civil Militia (spears, polearms)
         if (HasFeat(p, "Weapon Master"))
@@ -1425,7 +1434,7 @@ namespace Dnd
         bool thrown = t->SubClass == ITEM_SUBCLASS_WEAPON_THROWN;
         if (thrown && AbilityMod(p, STR) > AbilityMod(p, DEX))
             w.ability = STR;
-        w.proficient = ClassProficient(GetSheet(p).cls, t->SubClass) || HasFeat(p, "Weapon Master") || InJig(p);
+        w.proficient = AnyClassProficient(p, t->SubClass) || HasFeat(p, "Weapon Master") || InJig(p);
         w.thrown = thrown;
         w.crossbow = t->SubClass == ITEM_SUBCLASS_WEAPON_CROSSBOW;
         return true;
@@ -1462,7 +1471,7 @@ namespace Dnd
             Why(sHitWhy, "Tavern Brawler", str);
             Why(sDmgWhy, "Tavern Brawler", str);
         }
-        if (IsFighter(p) && Level(p) >= 3 && IsSubclass(p, "Champion"))
+        if (ClassLevel(p, CLASS_FIGHTER) >= 3 && IsSubclass(p, "Champion"))
             sCritMin = 19;                   // Improved Critical
         p->SetFacingToObject(target);
         sPointBlank = w.crossbow && HasFeat(p, "Crossbow Expert");
@@ -1520,7 +1529,7 @@ namespace Dnd
             Why(sHitWhy, "Tavern Brawler", str);
             Why(sDmgWhy, "Tavern Brawler", str);
         }
-        if (IsFighter(p) && Level(p) >= 3 && IsSubclass(p, "Champion"))
+        if (ClassLevel(p, CLASS_FIGHTER) >= 3 && IsSubclass(p, "Champion"))
             sCritMin = 19;                   // Improved Critical
         p->SetFacingToObject(target);
         sSneakReady = SneakReady(p);
@@ -2059,9 +2068,7 @@ namespace Dnd
             else
             {
                 Pay(p, COST_ACTION);
-                bool extraAttack = IsFighter(p) || IsClass(p, CLASS_BARBARIAN) || IsClass(p, CLASS_MONK) ||
-                    (IsSubclass(p, "Valor") && Level(p) >= 6);
-                if (extraAttack && Level(p) >= 5)
+                if (ExtraAttacks(p))              // (a fighter's, barbarian's or monk's 5th level, Valor 6, Thirsting Blade)
                     mc->extraAttacks = 1;
                 if (Held(mc->hastedBy, SPELL_HASTE))
                     ++mc->extraAttacks;
@@ -2557,7 +2564,7 @@ namespace Dnd
             if (w.twoHanded && HasStyle(p, "Great Weapon Fighting"))
                 w.dice.rerollLow = true;     // Fighting Style: Great Weapon Fighting
         }
-        if (IsFighter(p) && Level(p) >= 3 && IsSubclass(p, "Champion"))
+        if (ClassLevel(p, CLASS_FIGHTER) >= 3 && IsSubclass(p, "Champion"))
             sCritMin = 19;                   // Improved Critical
         p->SetFacingToObject(target);
         std::string what = opportunity ? "Opportunity Attack (" + w.name + ")" : (label.empty() ? w.name : label + " (" + w.name + ")");
@@ -3253,6 +3260,80 @@ namespace Dnd
         return tc && !tc->alive && !tc->gone;
     }
 
+    // ---------------------------------------------------------------- Magic Missile, a dart at a time
+    // what each cast in flight carries (its missile lands after the cast's bookkeeping): how many darts, and which number
+    // the first of them is (the first of the spell gets Empowered Evocation's bonus)
+    struct DartShot { int n = 0; int first = 1; };
+    static std::map<ObjectGuid, std::deque<DartShot>> sDartsInFlight;
+
+    static int DartsOf(Player* p) { return 2 + CastLevel(p, SPELL_MAGIC_MISSILE, 1); }
+
+    static void FireDarts(Player* p, Unit* target, SpellInfo const* spell, int n, int first, int total)
+    {
+        for (int i = 0; i < n && target->IsAlive(); ++i)
+        {
+            int no = first + i;
+            std::string detail;
+            int dmg = Dice{ 1, 4, 1 + (no == 1 ? EvocationBonus(p) : 0) }.Roll(false, detail);
+            Narrate(p, target, Acore::StringFormat("   dart {} of {} -> {}: {} = |cffffffff{}|r Force", no, total, Who(target),
+                detail, dmg));
+            DamageCtx d;
+            d.attacker = p;
+            d.victim = target;
+            d.amount = dmg;
+            d.type = DMG_FORCE;
+            d.spell = spell;
+            ApplyDamage(d);
+        }
+    }
+
+    // before the cast's effects: one dart (in a fight, on your turn, cast from memory) or all of them. True if it's a free one
+    static bool TakeDart(Player* p, Unit* target, bool fromItem, int& looks)
+    {
+        Combatant* me = CombatantOf(p->GetGUID());
+        int total = DartsOf(p);
+        auto& q = sDartsInFlight[p->GetGUID()];
+        if (fromItem || !me || !IsTurnOf(p))
+        {
+            q.push_back({ total, 1 });
+            looks = total - 1;
+            return false;
+        }
+        looks = 0;
+        bool free = me->dartsLeft > 0;
+        if (free)
+            q.push_back({ 1, total - me->dartsLeft-- + 1 });
+        else
+        {
+            q.push_back({ 1, 1 });
+            me->dartsLeft = total - 1;
+        }
+        if (target)
+            me->dartAt = target->GetGUID();
+        return free;
+    }
+
+    void FlushDarts(Player* p)
+    {
+        Combatant* me = p ? CombatantOf(p->GetGUID()) : nullptr;
+        if (!me || me->dartsLeft <= 0)
+            return;
+        int n = me->dartsLeft, total = DartsOf(p);
+        me->dartsLeft = 0;
+        Unit* t = ObjectAccessor::GetUnit(*p, me->dartAt);
+        SpellInfo const* si = sSpellMgr->GetSpellInfo(SPELL_MAGIC_MISSILE);
+        if (!t || !t->IsAlive() || !CombatantOf(t->GetGUID()) || !si)
+        {
+            Narrate(p, nullptr, Acore::StringFormat("{}'s last {} dart{} fade{} - nothing left to strike.", Who(p), n,
+                n == 1 ? "" : "s", n == 1 ? "s" : ""));
+            return;
+        }
+        Narrate(p, t, Acore::StringFormat("{}'s last {} dart{} fly at {}.", Who(p), n, n == 1 ? "" : "s", Who(t)));
+        for (int k = 0; k < n; ++k)
+            p->CastSpell(t, SPELL_VIS_DART, true);
+        FireDarts(p, t, si, n, total - n + 1, total);
+    }
+
     void ResolveHit(Unit* caster, Unit* target, SpellInfo const* spell)
     {
         if (!caster || !target || !spell)
@@ -3375,7 +3456,7 @@ namespace Dnd
             int mod = CastingMod(p) + HealBonus(p, lvl);
             std::string detail;
             int amount = std::max(1, Dice{ lvl, id == SPELL_HEALING_WORD ? 4 : 8, mod }.Roll(false, detail));
-            if (target != p && IsSubclass(p, "Life") && Level(p) >= 6)
+            if (target != p && IsSubclass(p, "Life") && ClassLevel(p, CLASS_CLERIC) >= 6)
                 ApplyHeal(p, p, 2 + lvl, spell);     // Blessed Healer
             Narrate(p, target, Acore::StringFormat("{} {} -> {}: {} = |cff80ff80{}|r hit points", Who(p),
                 id == SPELL_HEALING_WORD ? "Healing Word" : "Cure Wounds", Who(target), detail, amount));
@@ -3670,7 +3751,12 @@ namespace Dnd
             }
             case SPELL_HELP:
                 if (Player* tp = target->ToPlayer())
-                    GetUp(tp, 1, "helped up by " + std::string(p->GetName()));
+                {
+                    if (CombatantOf(tp->GetGUID()))
+                        Stabilize(tp, p->GetName());         // in a fight: steadied, not up
+                    else
+                        GetUp(tp, 1, "helped up by " + std::string(p->GetName()));
+                }
                 break;
             case SPELL_ARROW_FIRE:
             case SPELL_ARROW_ICE:
@@ -3831,21 +3917,16 @@ namespace Dnd
                 break;
             case SPELL_MAGIC_MISSILE:
             {
-                int darts = 2 + CastLevel(p, spell->Id, 1);
-                Narrate(p, target, Acore::StringFormat("{} Magic Missile -> {}: {} darts, auto-hit", Who(p), Who(target), darts));
-                for (int i = 0; i < darts && target->IsAlive(); ++i)
+                int total = DartsOf(p);
+                DartShot shot{ total, 1 };
+                if (auto q = sDartsInFlight.find(p->GetGUID()); q != sDartsInFlight.end() && !q->second.empty())
                 {
-                    std::string detail;
-                    int dmg = Dice{ 1, 4, 1 + (i == 0 ? EvocationBonus(p) : 0) }.Roll(false, detail);
-                    Narrate(p, target, Acore::StringFormat("   dart {}: {} = |cffffffff{}|r Force", i + 1, detail, dmg));
-                    DamageCtx d;
-                    d.attacker = p;
-                    d.victim = target;
-                    d.amount = dmg;
-                    d.type = DMG_FORCE;
-                    d.spell = spell;
-                    ApplyDamage(d);
+                    shot = q->second.front();
+                    q->second.pop_front();
                 }
+                if (shot.n >= total)
+                    Narrate(p, target, Acore::StringFormat("{} Magic Missile -> {}: {} darts, auto-hit", Who(p), Who(target), total));
+                FireDarts(p, target, spell, shot.n, shot.first, total);
                 break;
             }
             case SPELL_BURNING_HANDS:
@@ -4040,7 +4121,7 @@ namespace Dnd
                     bool hit = PlayerWeaponAttack(p, target, spell, false, "Flurry of Blows");
                     sForceUnarmed = false;
                     // Open Hand: each blow can topple them
-                    if (hit && target->IsAlive() && IsSubclass(p, "Open Hand") && Level(p) >= 3 &&
+                    if (hit && target->IsAlive() && IsSubclass(p, "Open Hand") && ClassLevel(p, CLASS_MONK) >= 3 &&
                         !SavingThrow(p, target, DEX, KiDC(p), false, "Open Hand Technique"))
                         KnockProne(p, target);
                 }
@@ -4653,9 +4734,16 @@ namespace Dnd
                 // the arc's height over that line: at least a metre, a fifth of the leap, and clear of every bump
                 float height = std::max({ 1.f, 0.2f * go, rise + 1.f });
                 float speedZ = std::sqrt(2.f * 19.2911f * height);     // (Movement::gravity: a jump's apex is v^2 / 2g)
+                // leaving a creature's reach by air still lets it swing (Mason, 2026-12-03 - BG3 itself lets a jump
+                // go free; here only Disengage does); knocked down by it, they never leave the ground
+                if (!OpportunityAttacks(p, p->GetPosition(), Position(x, y, z)))
+                {
+                    Narrate(p, nullptr, Acore::StringFormat("{} is cut down before the leap.", Who(p)));
+                    break;
+                }
                 if (Combatant* c = CombatantOf(p->GetGUID()))
                 {
-                    // jumping doesn't spend movement and doesn't provoke opportunity attacks (BG3 rules)
+                    // jumping doesn't spend movement (BG3 rules)
                     c->ignoreMoveUntil = GameTime::GetGameTimeMS().count() + 1100;   // the flight itself
                     c->lastPos.Relocate(x, y, z);
                     SetRooted(p, false);
@@ -4868,7 +4956,7 @@ namespace Dnd
                                 if (SavingThrow(p, u, WIS, SpellSaveDC(p), true, "Turn Undead"))
                                     continue;
                                 ++turned;
-                                if (Level(p) >= 5 && StatsOrDefault(u->ToCreature()).xp <= 100)
+                                if (ClassLevel(p, CLASS_CLERIC) >= 5 && StatsOrDefault(u->ToCreature()).xp <= 100)
                                 {
                                     Narrate(p, u, Acore::StringFormat("   {} crumbles before the holy power: |cffffe080destroyed|r.", Who(u)));
                                     DamageCtx d;
@@ -4891,7 +4979,7 @@ namespace Dnd
                 ++GetSheet(p).channelUsed;
                 SaveSheet(p);
                 PushSheet(p);
-                int pool = 5 * Level(p);
+                int pool = 5 * ClassLevel(p, CLASS_CLERIC);
                 std::vector<Player*> who;
                 p->GetMap()->DoForAllPlayers([&](Player* o)
                 {
@@ -4993,7 +5081,7 @@ namespace Dnd
                 Sheet& s = GetSheet(p);
                 ++s.secondWindUsed;
                 std::string detail;
-                int heal = Dice{ 1, 10, Level(p) }.Roll(false, detail);
+                int heal = Dice{ 1, 10, ClassLevel(p, CLASS_FIGHTER) }.Roll(false, detail);
                 ApplyHeal(p, p, heal, spell);
                 Narrate(p, nullptr, Acore::StringFormat("{} catches a Second Wind: {} = |cff80ff80{}|r hit points.", Who(p), detail, heal));
                 SaveSheet(p);
@@ -5046,7 +5134,7 @@ namespace Dnd
             case SPELL_WHOLENESS:
             {
                 GetSheet(p).wholenessUsed = 1;
-                int heal = 3 * Level(p);
+                int heal = 3 * ClassLevel(p, CLASS_MONK);
                 ApplyHeal(p, p, heal, spell);
                 Narrate(p, nullptr, Acore::StringFormat("{} draws on Wholeness of Body: |cff80ff80{}|r hit points.", Who(p), heal));
                 SaveSheet(p);
@@ -6474,10 +6562,10 @@ namespace Dnd
         int heal = HasFeat(p, "Durable") ? int(p->GetMaxHealth() - p->GetHealth()) : std::max<int>(1, p->GetMaxHealth() / 2);
         p->SetHealth(std::min<uint32>(p->GetMaxHealth(), p->GetHealth() + heal));
         std::string extra;
-        if (s.cls == CLASS_WIZARD && !s.arcaneRecoveryUsed)
+        if (IsClass(p, CLASS_WIZARD) && !s.arcaneRecoveryUsed)
         {
             // Arcane Recovery: recover spell slot levels up to half the wizard level (rounded up)
-            int budget = (Level(p) + 1) / 2;
+            int budget = (ClassLevel(p, CLASS_WIZARD) + 1) / 2;
             for (int lvl = std::min(5, budget); lvl >= 1 && budget > 0; --lvl)
                 while (lvl <= budget && s.slotsUsed[lvl] > 0)
                 {
@@ -6488,10 +6576,10 @@ namespace Dnd
             if (s.arcaneRecoveryUsed)
                 extra = " Arcane Recovery restores spell slots.";
         }
-        if (s.cls == CLASS_FIGHTER && (s.secondWindUsed || s.actionSurgeUsed || s.supUsed))
+        if (IsClass(p, CLASS_FIGHTER) && (s.secondWindUsed || s.actionSurgeUsed || s.supUsed))
         {
             s.secondWindUsed = s.actionSurgeUsed = s.supUsed = 0;
-            extra += Level(p) >= 2 ? " Second Wind and Action Surge are ready again." : " Second Wind is ready again.";
+            extra += ClassLevel(p, CLASS_FIGHTER) >= 2 ? " Second Wind and Action Surge are ready again." : " Second Wind is ready again.";
             if (SuperiorityMax(p) > 0)
                 extra += " Superiority dice restored.";
         }
@@ -6505,31 +6593,39 @@ namespace Dnd
             s.kiUsed = 0;                    // a monk's ki
             extra += " Your ki returns.";
         }
-        if (s.cls == CLASS_DND_WARLOCK)
+        if (IsClass(p, CLASS_DND_WARLOCK) && CasterLevel(p) > 0)
+        {
+            // Pact Magic beside a full caster's slots: the pact's own come back (at the pact level)
+            int pl = PactLevel(p);
+            s.slotsUsed[pl] = std::max(0, s.slotsUsed[pl] - PactSlots(p));
+            s.patronUsed = s.patron6Used = 0;
+            extra += " Your patron restores your Pact Magic.";
+        }
+        else if (IsClass(p, CLASS_DND_WARLOCK))
         {
             s.slotsUsed.fill(0);             // Pact Magic comes back on a short rest
             s.patronUsed = s.patron6Used = 0;
             extra += " Your patron restores your Pact Magic.";
         }
-        if (s.cls == CLASS_BARD && Level(p) >= 5 && s.inspirationUsed)
+        if (ClassLevel(p, CLASS_BARD) >= 5 && s.inspirationUsed)
         {
             s.inspirationUsed = 0;           // Font of Inspiration
             extra += " Your Bardic Inspiration returns.";
         }
-        if (s.cls == CLASS_CLERIC && s.channelUsed)
+        if (IsClass(p, CLASS_CLERIC) && s.channelUsed)
         {
             s.channelUsed = 0;
             extra += " Channel Divinity is ready again.";
         }
-        if (s.cls == CLASS_DND_DRUID && s.wildShapeUsed)
+        if (IsClass(p, CLASS_DND_DRUID) && s.wildShapeUsed)
         {
             s.wildShapeUsed = 0;
             extra += " Wild Shape is ready again.";
         }
-        if (IsSubclass(p, "Land") && Level(p) >= 2 && !s.naturalRecoveryUsed)
+        if (IsSubclass(p, "Land") && ClassLevel(p, CLASS_DND_DRUID) >= 2 && !s.naturalRecoveryUsed)
         {
             // Natural Recovery: spell slot levels back up to half the druid level (rounded up), once a long rest
-            int budget = (Level(p) + 1) / 2;
+            int budget = (ClassLevel(p, CLASS_DND_DRUID) + 1) / 2;
             for (int lvl = std::min(5, budget); lvl >= 1 && budget > 0; --lvl)
                 while (lvl <= budget && s.slotsUsed[lvl] > 0)
                 {
@@ -6542,10 +6638,10 @@ namespace Dnd
         }
         // Song of Rest: a bard (level 2+) in the party - this one or another within 30 m - adds 1d6
         {
-            bool song = s.cls == CLASS_BARD && Level(p) >= 2;
+            bool song = ClassLevel(p, CLASS_BARD) >= 2;
             p->GetMap()->DoForAllPlayers([&](Player* o)
             {
-                if (o != p && IsClass(o, CLASS_BARD) && Level(o) >= 2 && o->GetExactDist(p) <= 30.f)
+                if (o != p && ClassLevel(o, CLASS_BARD) >= 2 && o->GetExactDist(p) <= 30.f)
                     song = true;
             });
             if (song)
@@ -6556,9 +6652,9 @@ namespace Dnd
                 extra += Acore::StringFormat(" Song of Rest: +{}.", tune);
             }
         }
-        if (IsSubclass(p, "Abjuration") && Level(p) >= 6 && s.wardMade)
+        if (IsSubclass(p, "Abjuration") && ClassLevel(p, CLASS_WIZARD) >= 6 && s.wardMade)
         {
-            s.wardHp = 2 * Level(p) + Mod(s.abil[INT]);      // Warded Rest
+            s.wardHp = 2 * ClassLevel(p, CLASS_WIZARD) + Mod(s.abil[INT]);      // Warded Rest
             extra += " Your Arcane Ward is restored.";
         }
         SaveSheet(p);
@@ -6634,17 +6730,18 @@ namespace Dnd
         return v;
     }
 
-    bool KitHas(Player* p, uint32 id)
+    // one class's actions and spells, by its own level: a cleric 1 / wizard 4 has no 2nd-level cleric spells (5e's rule
+    // for multiclass spellcasters: what each class knows goes by that class's level; the slots are shared)
+    static bool ClassKit(Player* p, uint8 cls, uint32 id)
     {
-        Sheet& s = GetSheet(p);
-        int lvl = Level(p);
-        bool barb = s.cls == CLASS_BARBARIAN, rogue = s.cls == CLASS_DND_ROGUE, monk = s.cls == CLASS_MONK, sorc = s.cls == CLASS_SORCERER;
-        bool lock = s.cls == CLASS_DND_WARLOCK, bard = s.cls == CLASS_BARD, druid = s.cls == CLASS_DND_DRUID;
-        bool arcane = s.cls == CLASS_WIZARD || s.cls == CLASS_SORCERER;
-        bool cleric = s.cls == CLASS_CLERIC, tempest = cleric && IsSubclass(p, "Tempest");
-        bool wiz = s.cls == CLASS_WIZARD;
+        int lvl = ClassLevel(p, cls);
+        bool barb = cls == CLASS_BARBARIAN, rogue = cls == CLASS_DND_ROGUE, monk = cls == CLASS_MONK, sorc = cls == CLASS_SORCERER;
+        bool lock = cls == CLASS_DND_WARLOCK, bard = cls == CLASS_BARD, druid = cls == CLASS_DND_DRUID;
+        bool arcane = cls == CLASS_WIZARD || cls == CLASS_SORCERER;
+        bool cleric = cls == CLASS_CLERIC, tempest = cleric && IsSubclass(p, "Tempest");
+        bool wiz = cls == CLASS_WIZARD;
         int pl = lock ? PactLevel(p) : 0;
-        auto slot = [p](int l) { return SlotsMax(p, l) > 0; };
+        auto slot = [p, cls](int l) { return ClassSlotsMax(p, cls, l) > 0; };
         switch (id)
         {
             case SPELL_VICIOUS_MOCKERY:
@@ -6674,12 +6771,12 @@ namespace Dnd
             case SPELL_WITCH_BOLT:          return arcane || lock;
             case SPELL_SLEEP:               return arcane || bard;
             case SPELL_HEROISM:             return bard;
-            case SPELL_CLOUD_OF_DAGGERS:    return ((arcane || bard) && slot(2)) || (lock && PactLevel(p) >= 2);
+            case SPELL_CLOUD_OF_DAGGERS:    return ((arcane || bard) && slot(2)) || pl >= 2;
             case SPELL_WEB:
             case SPELL_BLUR:                return arcane && slot(2);
-            case SPELL_FEAR:                return ((arcane || bard) && slot(3)) || (lock && PactLevel(p) >= 3);
+            case SPELL_FEAR:                return ((arcane || bard) && slot(3)) || pl >= 3;
             case SPELL_STINKING_CLOUD:      return (arcane || bard) && slot(3);
-            case SPELL_HUNGER_OF_HADAR:     return lock && PactLevel(p) >= 3;
+            case SPELL_HUNGER_OF_HADAR:     return pl >= 3;
             case SPELL_SLEET_STORM:         return (arcane || druid || tempest) && slot(3);
             case SPELL_PRODUCE_FLAME:
             case SPELL_SHILLELAGH:
@@ -6695,8 +6792,8 @@ namespace Dnd
             case SPELL_RANGED_ATTACK:       return true;     // anyone can shoot what's in the ranged slot (a cleric's light
                                                              // crossbow is a simple weapon; the unproficient just lack the bonus)
             case SPELL_OFFHAND_ATTACK:      return !IsCaster(p) || HasPact(p, "Blade");
-            case SPELL_SECOND_WIND:         return s.cls == CLASS_FIGHTER;
-            case SPELL_ACTION_SURGE:        return s.cls == CLASS_FIGHTER && lvl >= 2;
+            case SPELL_SECOND_WIND:         return cls == CLASS_FIGHTER;
+            case SPELL_ACTION_SURGE:        return cls == CLASS_FIGHTER && lvl >= 2;
             case SPELL_TRIP_ATTACK:
             case SPELL_PUSHING_ATTACK:
             case SPELL_MENACING_ATTACK:     return SuperiorityMax(p) > 0;
@@ -6727,7 +6824,7 @@ namespace Dnd
             case SPELL_ARMOR_OF_AGATHYS:
             case SPELL_HELLISH_REBUKE:
             case SPELL_ARMS_OF_HADAR:       return lock;
-            case SPELL_VAMPIRIC_TOUCH:      return lock && PactLevel(p) >= 3;
+            case SPELL_VAMPIRIC_TOUCH:      return pl >= 3;
             case SPELL_DISSONANT_WHISPERS:  return (lock && IsSubclass(p, "Great Old One")) || bard;
             case SPELL_FAERIE_FIRE:         return (lock && IsSubclass(p, "Archfey")) || bard || druid;
             case SPELL_FEY_PRESENCE:        return lock && IsSubclass(p, "Archfey");
@@ -6781,11 +6878,19 @@ namespace Dnd
         }
     }
 
+    bool KitHas(Player* p, uint32 id)
+    {
+        for (auto const& [c, lvl] : ClassLevels(p))
+            if (ClassKit(p, c, id))
+                return true;
+        return false;
+    }
+
     // the casters' spells: a wizard knows them all, a sorcerer all but Grease (not on the sorcerer's list); leveled
     // spells once there's a slot for them
-    static bool SpellKnown(Player* p, uint32 id)
+    static bool ClassSpellKnown(Player* p, uint8 cls, uint32 id)
     {
-        if (IsClass(p, CLASS_DND_WARLOCK))
+        if (cls == CLASS_DND_WARLOCK)
         {
             // a warlock's borrowings: the Tome's cantrips, the Fiend's fire, the invocations' at-will spells, and the
             // 2nd-level spells on the warlock list once the pact slots reach 2nd level
@@ -6802,22 +6907,39 @@ namespace Dnd
                 default:                    return false;
             }
         }
-        if (IsClass(p, CLASS_BARD))
+        if (cls == CLASS_BARD)
             switch (id)
             {
-                case SPELL_SHATTER: case SPELL_HOLD_PERSON: return SlotsMax(p, 2) > 0;
-                case SPELL_FIREBALL: case SPELL_MISTY_STEP: return Level(p) >= 6 && IsSubclass(p, "Lore");   // Magical Secrets
+                case SPELL_SHATTER: case SPELL_HOLD_PERSON: return ClassSlotsMax(p, cls, 2) > 0;
+                case SPELL_FIREBALL: case SPELL_MISTY_STEP: return ClassLevel(p, cls) >= 6 && IsSubclass(p, "Lore");   // Magical Secrets
                 default: return false;
             }
-        if (IsClass(p, CLASS_DND_DRUID))
-            return (id == SPELL_HOLD_PERSON && SlotsMax(p, 2) > 0) || id == SPELL_ICE_KNIFE;
-        if (IsClass(p, CLASS_CLERIC))
-            return (id == SPELL_HOLD_PERSON && SlotsMax(p, 2) > 0) ||
-                (id == SPELL_SHATTER && SlotsMax(p, 2) > 0 && IsSubclass(p, "Tempest"));   // a Tempest domain spell
-        if (!IsCaster(p) || (IsClass(p, CLASS_SORCERER) && id == SPELL_GREASE))
+        if (cls == CLASS_DND_DRUID)
+            return (id == SPELL_HOLD_PERSON && ClassSlotsMax(p, cls, 2) > 0) || id == SPELL_ICE_KNIFE;
+        if (cls == CLASS_CLERIC)
+            return (id == SPELL_HOLD_PERSON && ClassSlotsMax(p, cls, 2) > 0) ||
+                (id == SPELL_SHATTER && ClassSlotsMax(p, cls, 2) > 0 && IsSubclass(p, "Tempest"));   // a Tempest domain spell
+        if (ClassInfo(cls)->cast == ABILITY_COUNT || (cls == CLASS_SORCERER && id == SPELL_GREASE))
             return false;
+        // the wizard (and the old sorcerer): the whole arcane list, leveled spells once that class has a slot for them
         ActionInfo const* a = GetAction(id);
-        return !a || a->slotLevel < 1 || SlotsMax(p, a->slotLevel) > 0;
+        return !a || a->slotLevel < 1 || ClassSlotsMax(p, cls, a->slotLevel) > 0;
+    }
+
+    static bool SpellKnown(Player* p, uint32 id)
+    {
+        for (auto const& [c, lvl] : ClassLevels(p))
+            if (ClassSpellKnown(p, c, id))
+                return true;
+        return false;
+    }
+
+    bool ClassGivesSpell(Player* p, uint8 cls, uint32 id)
+    {
+        if (ClassLevel(p, cls) <= 0)
+            return false;
+        std::vector<uint32> const& book = WizardKit();     // (ClassSpellKnown answers for the spellbook's spells only)
+        return ClassKit(p, cls, id) || (std::find(book.begin(), book.end(), id) != book.end() && ClassSpellKnown(p, cls, id));
     }
 
     // ---------------------------------------------------------------- mounts
@@ -7173,7 +7295,7 @@ namespace Dnd
             return;
         }
         // Misty Escape (Archfey 6): hurt, the warlock vanishes - hidden - once a short rest
-        if (p->IsAlive() && Level(p) >= 6 && IsSubclass(p, "Archfey") && !s.patron6Used && amount > 0)
+        if (p->IsAlive() && ClassLevel(p, CLASS_DND_WARLOCK) >= 6 && IsSubclass(p, "Archfey") && !s.patron6Used && amount > 0)
         {
             s.patron6Used = 1;
             me->reactionUsed = true;
@@ -7195,6 +7317,8 @@ class spell_dnd_generic : public SpellScript
 
     bool fromScroll = false;                 // read from a scroll: no slot spent (the scroll is gone by AfterCast)
     int slotBefore = -1;                     // the slot this cast costs, decided before it takes up concentration
+    bool freeDart = false;                   // Magic Missile: one more dart of a cast already paid for
+    int dartLooks = 2;                       // Magic Missile: the extra darts the client is shown (Volley)
 
     SpellCastResult CheckCast()
     {
@@ -7204,6 +7328,7 @@ class spell_dnd_generic : public SpellScript
         ActionInfo const* a = GetAction(GetSpellInfo()->Id);
         if (!a)
             return SPELL_CAST_OK;
+        NoteCastingClass(p, GetSpellInfo()->Id);  // (a multiclass caster: whose ability and slots it uses)
         bool fighting = InCombat(p);
         std::string why;
         uint32 id = GetSpellInfo()->Id;
@@ -7218,7 +7343,7 @@ class spell_dnd_generic : public SpellScript
             if (WildShapeOf(p) && IsSpellAction(id))
                 bdWhy = "You can't cast spells in beast form. Revert first (a Bonus Action).";
             else if (id == SPELL_BARDIC_INSPIRATION && GetSheet(p).inspirationUsed >= InspirationMax(p))
-                bdWhy = Level(p) >= 5 ? "No Bardic Inspiration left. A short rest restores it."
+                bdWhy = ClassLevel(p, CLASS_BARD) >= 5 ? "No Bardic Inspiration left. A short rest restores it."
                     : "No Bardic Inspiration left. A long rest restores it.";
             else if (id == SPELL_BARDIC_INSPIRATION && (!bt || bt == p || !bt->IsPlayer()))
                 bdWhy = "Bardic Inspiration: another player, within 18 m.";
@@ -7247,11 +7372,19 @@ class spell_dnd_generic : public SpellScript
             }
         }
         if (id == SPELL_HELP)
-            if (Unit* ht = GetExplTargetUnit(); !ht || ht == p || !ht->IsPlayer() || !IsDowned(ht))
+        {
+            Unit* ht = GetExplTargetUnit();
+            if (!ht || ht == p || !ht->IsPlayer() || !IsDowned(ht))
             {
                 Error(p, "Help: an ally who is down, next to you.");
                 return SPELL_FAILED_DONT_REPORT;
             }
+            if (Combatant* hc = CombatantOf(ht->GetGUID()); hc && hc->stable)
+            {
+                Error(p, "They're stable already - healing or a potion gets them up.");
+                return SPELL_FAILED_DONT_REPORT;
+            }
+        }
         if (id == SPELL_FLEE && fighting && IsTurnOf(p))
         {
             std::string fleeWhy;
@@ -7334,7 +7467,8 @@ class spell_dnd_generic : public SpellScript
             why = "You can only do that in combat.";
         else if (a->outOfCombatOnly && fighting)
             why = "You can't do that in combat.";
-        else if (!extra && !gwm && !CanPay(p, CostFor(p, id, a->cost), why))
+        else if (!extra && !gwm && !CanPay(p, id == SPELL_MAGIC_MISSILE && !GetCastItem() && CombatantOf(p->GetGUID()) &&
+            CombatantOf(p->GetGUID())->dartsLeft > 0 ? COST_NONE : CostFor(p, id, a->cost), why))
             ;
         else if (int sl = SlotToSpend(p, id, a->slotLevel); sl >= 1 && SlotsLeft(p, sl) <= 0 && !GetCastItem())
             why = IsClass(p, CLASS_DND_WARLOCK) ? std::string("No Pact Magic slots left. A short rest restores them.")
@@ -7351,12 +7485,29 @@ class spell_dnd_generic : public SpellScript
         return SPELL_FAILED_DONT_REPORT;
     }
 
+    // Magic Missile's darts and Scorching Ray's bolts fly three at a time: the spell's own, then two more a moment apart
+    // (looks only - the spell resolved all three; tools/make_patch.py build_visuals has their look)
+    static void Volley(Unit* caster, Unit* target, uint32 spellId, int extra)
+    {
+        if (!target || (spellId != SPELL_MAGIC_MISSILE && spellId != SPELL_SCORCHING_RAY))
+            return;
+        uint32 look = spellId == SPELL_MAGIC_MISSILE ? SPELL_VIS_DART : SPELL_VIS_RAY;
+        ObjectGuid at = target->GetGUID();
+        for (int k = 1; k <= extra; ++k)
+            caster->m_Events.AddEventAtOffset([caster, at, look]()
+            {
+                if (Unit* u = ObjectAccessor::GetUnit(*caster, at))
+                    caster->CastSpell(u, look, true);
+            }, Milliseconds(k * 170));
+    }
+
     void AfterCastHandler()
     {
         Unit* caster = GetCaster();
         if (!caster)
             return;
         SpellInfo const* info = GetSpellInfo();
+        Volley(caster, GetExplTargetUnit(), info->Id, info->Id == SPELL_MAGIC_MISSILE ? dartLooks : 2);
         if (Player* p = caster->ToPlayer())
         {
             ActionInfo const* a = GetAction(info->Id);
@@ -7366,6 +7517,8 @@ class spell_dnd_generic : public SpellScript
                 --me->extraAttacks;              // the second swing of an Attack action already taken
                 PushEconomy(p);
             }
+            else if (a && freeDart)
+                PushEconomy(p);                  // (one more dart: nothing to pay)
             else if (a && info->Id == SPELL_ATTACK && me && me->actionUsed && me->gwmReady && !me->bonusUsed)
             {
                 me->bonusUsed = true;            // Great Weapon Master's attack
@@ -7376,12 +7529,10 @@ class spell_dnd_generic : public SpellScript
             {
                 Pay(p, CostFor(p, info->Id, a->cost));
                 UseCastMeta(p, "quicken");
-                bool extraAttack = IsFighter(p) || IsClass(p, CLASS_BARBARIAN) || IsClass(p, CLASS_MONK) ||
-                    HasInvocation(p, "Thirsting Blade") || (IsSubclass(p, "Valor") && Level(p) >= 6);
                 BeastForm const* bf = WildShapeOf(p);
                 if (bf && bf->attack2 && IsAttackAction(info->Id) && me && a->cost == COST_ACTION)
                     me->extraAttacks = 1;            // the beast's second attack (claws, then the bite)
-                else if (IsAttackAction(info->Id) && me && extraAttack && Level(p) >= 5 && a->cost == COST_ACTION)
+                else if (IsAttackAction(info->Id) && me && ExtraAttacks(p) && a->cost == COST_ACTION)
                 {
                     me->extraAttacks = 1;
                     Dnd::Log(p, "|cffffd100Extra Attack:|r you can attack once more this action.");
@@ -7413,8 +7564,12 @@ class spell_dnd_generic : public SpellScript
                     info->Id == SPELL_SLEET_STORM || info->Id == SPELL_CREATE_BONFIRE || info->Id == SPELL_FLAMING_SPHERE ||
                     info->Id == SPELL_THUNDER_STEP || info->Id == SPELL_BLACK_TENTACLES || info->Id == SPELL_DIMENSION_DOOR)
                     ResolveDest(p, *dest, info);
-            if (a && a->slotLevel >= 1)
+            if (a && a->slotLevel >= 1 && !freeDart)
                 WildSurge(p);                    // a wild sorcerer's magic may surge
+            if (info->Id == SPELL_MAGIC_MISSILE && me && me->dartsLeft > 0)
+                Dnd::Log(p, Acore::StringFormat("|cffb48cff{} dart{} left:|r cast Magic Missile again at any target (free), or "
+                    "End Turn sends {} at the same one.", me->dartsLeft, me->dartsLeft == 1 ? "" : "s",
+                    me->dartsLeft == 1 ? "it" : "them"));
         }
         ResolveCast(caster, info);
         if (Player* p = caster->ToPlayer())
@@ -7432,6 +7587,7 @@ class spell_dnd_generic : public SpellScript
         {
             if (ActionInfo const* sa = GetAction(GetSpellInfo()->Id))
             {
+                NoteCastingClass(p, GetSpellInfo()->Id);
                 slotBefore = SlotToSpend(p, GetSpellInfo()->Id, sa->slotLevel);
                 // the level it goes off at: the slot's; a scroll's or a wand's, and an invocation's, the spell's own; a free
                 // repeat (the storm overhead, the spectral weapon) keeps the level it was first cast at
@@ -7441,12 +7597,14 @@ class spell_dnd_generic : public SpellScript
                         NoteCastLevel(p, GetSpellInfo()->Id, sa->slotLevel);
                     else if (slotBefore >= 1)
                         NoteCastLevel(p, GetSpellInfo()->Id, slotBefore);
-                    if (slotBefore > sa->slotLevel && !GetCastItem() && !IsClass(p, CLASS_DND_WARLOCK))
+                    if (slotBefore > sa->slotLevel && !GetCastItem() && CastingClass(p) != CLASS_DND_WARLOCK)
                         Narrate(p, nullptr, Acore::StringFormat("{} casts {} with a |cff80c0fflevel {} slot|r.", Who(p),
                             GetSpellInfo()->SpellName[0], slotBefore));
                 }
             }
-            if (IsSpellAction(GetSpellInfo()->Id))
+            if (GetSpellInfo()->Id == SPELL_MAGIC_MISSILE)
+                freeDart = TakeDart(p, GetExplTargetUnit(), GetCastItem() != nullptr, dartLooks);
+            if (IsSpellAction(GetSpellInfo()->Id) && !freeDart)
                 TakeMeta(p, GetSpellInfo()->Id);
             if (GetCastItem() && IsSpellAction(GetSpellInfo()->Id))
                 if (ActionInfo const* sa = GetAction(GetSpellInfo()->Id))

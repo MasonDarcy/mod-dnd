@@ -1047,7 +1047,8 @@ namespace
         if (partner && IsDowned(partner))
         {
             float d = p->GetExactDist(partner);
-            if (!me->actionUsed && d <= 2.f && cast(SPELL_HELP, partner))
+            Combatant* pc = CombatantOf(partner->GetGUID());
+            if (!me->actionUsed && d <= 2.f && !(pc && pc->stable) && cast(SPELL_HELP, partner))
                 return;
             if (!me->bonusUsed && HasPotion(p) && d <= 18.f && p->IsWithinLOSInMap(partner))
             {
@@ -1654,6 +1655,28 @@ namespace
             Expect(s, "Jump costs the Bonus Action", [](Ctx& c) { return BotC(c)->bonusUsed && !BotC(c)->actionUsed; });
             ExpectEq(s, "a jump spends no movement", [](Ctx& c) { return BotC(c)->moved; }, 0.0, 0.3);
         });
+        // leaving a creature's reach by a jump still provokes (Mason, 2026-12-03); Disengage first and it doesn't
+        add("common.a_jump_out_of_reach_provokes", [=](Script& s)
+        {
+            AddBot(s, { FIGHTER, 3, "", { "style:Defense" } });
+            AddMob(s, {});
+            StartFight(s);
+            CastAt(s, SPELL_JUMP, -4.f, 0.f);
+            ExpectCastOk(s);
+            ExpectSaw(s, "makes an Opportunity Attack");
+        });
+        add("common.a_jump_after_disengage_goes_free", [=](Script& s)
+        {
+            AddBot(s, { FIGHTER, 3, "", { "style:Defense" } });
+            AddMob(s, {});
+            StartFight(s);
+            Cast(s, SPELL_DISENGAGE, -1);
+            ExpectCastOk(s);
+            CastAt(s, SPELL_JUMP, -4.f, 0.f);
+            ExpectCastOk(s);
+            ExpectSaw(s, "jumps");
+            ExpectNotSaw(s, "Opportunity Attack");
+        });
         add("common.a_strong_jump_goes_far", [=](Script& s)
         {
             // Strength 16: 16 x 0.75 = 12 m. A leap to a spot 10 m off lands there (the spell's range used to stop
@@ -2102,6 +2125,7 @@ namespace
             ExpectDrop(s, 3, 0, "1d8 (3)");
             Expect(s, "the target loses its reactions", [](Ctx& c) { return MobC(c)->noReaction; });
         });
+        // in a fight the darts go one a cast: the first pays (Action, slot), each recast that turn is one more, free
         add("wizard.magic_missile", [=](Script& s)
         {
             AddBot(s, wiz1);
@@ -2110,8 +2134,55 @@ namespace
             Rig(s, {}, 2);
             Cast(s, SPELL_MAGIC_MISSILE);
             ExpectCastOk(s);
-            ExpectDrop(s, 9, 0, "3 darts x (1d4 (2) + 1), no attack roll");
+            ExpectDrop(s, 3, 0, "the first dart: 1d4 (2) + 1, no attack roll");
             ExpectEq(s, "1st-level slots used", [](Ctx& c) { return GetSheet(Bot(c)).slotsUsed[1]; }, 1);
+            ExpectEq(s, "two darts to come", [](Ctx& c) { return BotC(c)->dartsLeft; }, 2);
+            Cast(s, SPELL_MAGIC_MISSILE);
+            ExpectCastOk(s);
+            ExpectDrop(s, 3, 0, "the second dart");
+            Cast(s, SPELL_MAGIC_MISSILE);
+            ExpectCastOk(s);
+            ExpectDrop(s, 3, 0, "the third dart");
+            ExpectEq(s, "still one slot for all three", [](Ctx& c) { return GetSheet(Bot(c)).slotsUsed[1]; }, 1);
+            ExpectEq(s, "no darts left", [](Ctx& c) { return BotC(c)->dartsLeft; }, 0);
+            Cast(s, SPELL_MAGIC_MISSILE);
+            Expect(s, "a fourth cast needs an Action again: refused", [](Ctx& c) { return int(c.v["cast"]) != SPELL_CAST_OK; });
+        });
+        // the darts split however the caster likes: one at the first creature, two at the second
+        add("wizard.magic_missile_splits_its_darts", [=](Script& s)
+        {
+            AddBot(s, wiz1);
+            AddMob(s, { 8.f, 0.f, Stats(HUMANOID, 30) });
+            AddMob(s, { 8.f, 4.f, Stats(HUMANOID, 30) });
+            StartFight(s);
+            Rig(s, {}, 2);
+            Cast(s, SPELL_MAGIC_MISSILE, 0);
+            ExpectDrop(s, 3, 0, "dart 1 at the first creature");
+            ExpectDrop(s, 0, 1, "nothing at the second");
+            Cast(s, SPELL_MAGIC_MISSILE, 1);
+            ExpectCastOk(s);
+            ExpectDrop(s, 3, 1, "dart 2 at the second");
+            ExpectDrop(s, 0, 0, "nothing more at the first");
+            Cast(s, SPELL_MAGIC_MISSILE, 1);
+            ExpectDrop(s, 3, 1, "dart 3 at the second too");
+            ExpectEq(s, "one slot", [](Ctx& c) { return GetSheet(Bot(c)).slotsUsed[1]; }, 1);
+        });
+        // End Turn with darts unsent: they fly at the last dart's target
+        add("wizard.magic_missile_end_turn_sends_the_rest", [=](Script& s)
+        {
+            AddBot(s, wiz1);
+            AddMob(s, { 8.f, 0.f, Stats(HUMANOID, 30) });
+            StartFight(s);
+            Rig(s, {}, 2);
+            Cast(s, SPELL_MAGIC_MISSILE);
+            ExpectDrop(s, 3, 0, "the first dart");
+            Act(s, [](Ctx& c)
+            {
+                Remember(c);
+                EndTurn(Bot(c));
+                CheckEq(c, Dropped(c, 0), 6, "End Turn: the other two, 3 each");
+                CheckEq(c, BotC(c)->dartsLeft, 0, "none left");
+            });
         });
         // upcasting (the slot picked on the action bar: ArmUpcast). A 2nd-level slot: four darts x (1d4 (2) + 1) = 12; the
         // 2nd-level slot goes, the 1st-level ones stay; and the pick is used up - the next one is three darts again
@@ -2125,7 +2196,8 @@ namespace
             ExpectSaw(s, "UC^");
             Cast(s, SPELL_MAGIC_MISSILE);
             ExpectCastOk(s);
-            ExpectDrop(s, 12, 0, "four darts x 3");
+            ExpectDrop(s, 3, 0, "the first of the darts: 3");
+            ExpectEq(s, "four darts: three to come", [](Ctx& c) { return BotC(c)->dartsLeft; }, 3);
             Act(s, [](Ctx& c)
             {
                 CheckEq(c, GetSheet(Bot(c)).slotsUsed[2], 1, "a 2nd-level slot");
@@ -2518,7 +2590,9 @@ namespace
             NextTurn(s);
             Rig(s, {}, 2);
             Cast(s, SPELL_MAGIC_MISSILE);
-            ExpectDrop(s, 12, 0, "Magic Missile 3 x 3 + INT 3 once");
+            ExpectDrop(s, 6, 0, "Magic Missile's first dart 3 + INT 3");
+            Cast(s, SPELL_MAGIC_MISSILE);
+            ExpectDrop(s, 3, 0, "the second, no bonus: INT 3 once");
         });
         add("wizard.evocation_potent_cantrip", [=](Script& s)
         {
@@ -9255,6 +9329,7 @@ namespace
                                 for (std::string const& m : sMsgs)
                                     if (m.rfind("LP^", 0) == 0)
                                         kind = m.substr(3);
+                                kind = kind.substr(0, kind.find('^'));   // ("subclass^Wizard": which class's)
                                 if (kind.empty())
                                     return;
                                 std::size_t before = sh.picks.size();
@@ -9651,6 +9726,191 @@ namespace
                 CheckEq(c, beams, 1, "one beam");
                 Check(c, float(Mob(c, 1)->GetHealth()) < c.v["hp1"], "and it burns there");
                 Check(c, BotC(c)->concentration == SPELL_MOONBEAM, "still concentrating");
+            });
+        });
+        // ---- multiclassing (BG3's rules: any class at a level-up) and the respec
+        // a fighter's 2nd level taken as a wizard: fighter 1 / wizard 1. The wizard's level is a d6 (4 + CON) where the
+        // fighter's was a d10 (6 + CON): 2 hit points fewer. Two 1st-level slots (caster level 1), the wizard's spells,
+        // Second Wind still (fighter 1), not Action Surge (fighter 2)
+        add("multiclass.a_level_in_another_class", [=](Script& s)
+        {
+            AddBot(s, { FIGHTER, 2 });
+            Act(s, [](Ctx& c)
+            {
+                Player* p = Bot(c);
+                int fighterHp = MaxHp(p);
+                GetSheet(p).track.clear();
+                CheckEq(c, ClassPending(p), 1, "level 2's class not chosen yet");
+                sMsgs.clear();
+                PushPendingChoices(p);
+                Check(c, Saw("LP^class^2"), "the choice that waits: level 2's class");
+                HandlePick(p, "class^Wizard");
+                CheckEq(c, ClassLevel(p, CLASS_FIGHTER), 1, "fighter 1");
+                CheckEq(c, ClassLevel(p, CLASS_WIZARD), 1, "wizard 1");
+                CheckEq(c, ClassPending(p), 0, "nothing left to choose");
+                CheckEq(c, MaxHp(p), fighterHp - 2, "a d6 level (4 + CON) where a d10 one was (6 + CON)");
+                CheckEq(c, SlotsMax(p, 1), 2, "two 1st-level slots");
+                Check(c, p->HasSpell(SPELL_MAGIC_MISSILE) && p->HasSpell(SPELL_FIRE_BOLT), "the wizard's spells");
+                Check(c, p->HasSpell(SPELL_SECOND_WIND) && !p->HasSpell(SPELL_ACTION_SURGE), "Second Wind, not Action Surge");
+                Check(c, Saw("LU^2^") && Saw("Wizard 1"), "the level's card, for the wizard's first level");
+            });
+        });
+        // cleric 3 / wizard 2: slots by caster level 5 (4 / 3 / 2), but each class knows what its own level gives - the
+        // cleric's 2nd-level spells, no 3rd-level spell from either, no 2nd-level wizard spell
+        add("multiclass.slots_pool_spells_follow_each_class", [=](Script& s)
+        {
+            AddBot(s, { CLERIC, 5, "Life" });
+            Act(s, [](Ctx& c)
+            {
+                Player* p = Bot(c);
+                GetSheet(p).track = { CLASS_CLERIC, CLASS_CLERIC, CLASS_WIZARD, CLASS_WIZARD };
+                EnsureKit(p);
+                CheckEq(c, CasterLevel(p), 5, "caster level 5");
+                CheckEq(c, SlotsMax(p, 1), 4, "4 1st-level slots");
+                CheckEq(c, SlotsMax(p, 2), 3, "3 2nd-level slots");
+                CheckEq(c, SlotsMax(p, 3), 2, "2 3rd-level slots");
+                Check(c, p->HasSpell(SPELL_AID), "cleric 3: Aid");
+                Check(c, !p->HasSpell(SPELL_SPIRIT_GUARDIANS) && !p->HasSpell(SPELL_FIREBALL), "no 3rd-level spell");
+                Check(c, p->HasSpell(SPELL_MAGIC_MISSILE) && !p->HasSpell(SPELL_SCORCHING_RAY), "wizard 2: 1st-level spells only");
+            });
+        });
+        // wizard 1 / cleric 1 (INT 16, WIS 12): a cleric spell's DC is 8 + 2 + WIS 1 = 11, a wizard spell's 8 + 2 + INT 3 = 13
+        add("multiclass.each_class_casts_with_its_ability", [=](Script& s)
+        {
+            AddBot(s, { WIZ, 2 });
+            Act(s, [](Ctx& c)
+            {
+                Player* p = Bot(c);
+                GetSheet(p).track = { CLASS_CLERIC };
+                EnsureKit(p);
+                NoteCastingClass(p, SPELL_SACRED_FLAME);
+                CheckEq(c, SpellSaveDC(p), 11, "Sacred Flame: the cleric's Wisdom");
+                NoteCastingClass(p, SPELL_MAGIC_MISSILE);
+                CheckEq(c, SpellSaveDC(p), 13, "Magic Missile: the wizard's Intelligence");
+            });
+        });
+        // rogue 3 / fighter 2: Sneak Attack 2d6 (rogue 3), Action Surge (fighter 2), no Extra Attack (fighter 5), the
+        // proficiency bonus of level 5 (+3)
+        add("multiclass.features_follow_their_class_level", [=](Script& s)
+        {
+            AddBot(s, { ROGUE, 5 });
+            Act(s, [](Ctx& c)
+            {
+                Player* p = Bot(c);
+                GetSheet(p).track = { CLASS_DND_ROGUE, CLASS_DND_ROGUE, CLASS_FIGHTER, CLASS_FIGHTER };
+                EnsureKit(p);
+                CheckEq(c, SneakDice(p), 2, "Sneak Attack 2d6");
+                Check(c, p->HasSpell(SPELL_ACTION_SURGE), "Action Surge");
+                CheckEq(c, ExtraAttacks(p), 0, "no Extra Attack");
+                CheckEq(c, Prof(Level(p)), 3, "proficiency +3");
+            });
+        });
+        // warlock 2 / wizard 1: the pact's two slots (1st level) and the wizard's two: four. A short rest brings back the
+        // pact's two
+        add("multiclass.pact_magic_beside_spell_slots", [=](Script& s)
+        {
+            AddBot(s, { LOCK, 3, "Fiend" });
+            Act(s, [](Ctx& c)
+            {
+                Player* p = Bot(c);
+                GetSheet(p).track = { CLASS_DND_WARLOCK, CLASS_WIZARD };
+                EnsureKit(p);
+                CheckEq(c, SlotsMax(p, 1), 4, "four 1st-level slots");
+                GetSheet(p).slotsUsed[1] = 4;
+                GetSheet(p).arcaneRecoveryUsed = true;   // (the wizard's Arcane Recovery would bring one more)
+                ShortRest(p);
+                CheckEq(c, SlotsLeft(p, 1), 2, "a short rest: the pact's two back");
+            });
+        });
+        // ASIs come with a class's 4th level: fighter 3 / wizard 3 has none, fighter 4 / wizard 2 one
+        add("multiclass.ability_improvements_by_class_level", [=](Script& s)
+        {
+            AddBot(s, { FIGHTER, 6 });
+            Act(s, [](Ctx& c)
+            {
+                Player* p = Bot(c);
+                int str = GetSheet(p).abil[STR];
+                GetSheet(p).track = { CLASS_FIGHTER, CLASS_FIGHTER, CLASS_WIZARD, CLASS_WIZARD, CLASS_WIZARD };
+                HandlePick(p, "asi^STR");
+                CheckEq(c, GetSheet(p).abil[STR], str, "fighter 3 / wizard 3: no ASI");
+                GetSheet(p).track = { CLASS_FIGHTER, CLASS_FIGHTER, CLASS_FIGHTER, CLASS_WIZARD, CLASS_WIZARD };
+                HandlePick(p, "asi^STR");
+                CheckEq(c, GetSheet(p).abil[STR], str + 2, "fighter 4 / wizard 2: +2 Strength");
+            });
+        });
+        // a subclass for each class, when that class reaches its subclass level: cleric 1 (Life) / warlock 1 / wizard 2 takes Evocation,
+        // and keeps Life; one tradition only; the warlock's patron (due at 1) comes too
+        add("multiclass.a_subclass_for_each_class", [=](Script& s)
+        {
+            AddBot(s, { CLERIC, 4, "Life" });
+            Act(s, [](Ctx& c)
+            {
+                Player* p = Bot(c);
+                GetSheet(p).track = { CLASS_DND_WARLOCK, CLASS_WIZARD, CLASS_WIZARD };
+                HandlePick(p, "subclass^Evocation");
+                Check(c, IsSubclass(p, "Evocation") && IsSubclass(p, "Life"), "Evocation beside Life");
+                HandlePick(p, "subclass^Abjuration");
+                Check(c, !IsSubclass(p, "Abjuration"), "one tradition");
+                HandlePick(p, "subclass^Tempest");
+                Check(c, !IsSubclass(p, "Tempest"), "one domain");
+                sMsgs.clear();
+                PushPendingChoices(p);
+                Check(c, Saw("LP^subclass^Warlock") || Saw("LP^feat1"), "the warlock 1's patron is due");
+                HandlePick(p, "subclass^Fiend");
+                Check(c, SubclassOf(p, CLASS_DND_WARLOCK) == "Fiend", "the Fiend");
+            });
+        });
+        // Brother Marrow's respec: 50 gp a level (fighter 1 / wizard 2: 150 gp). The levels' choices go; the classes go back
+        // to choosing; the scores are the build's (STR 15 + 2, CON 14 + 1) with the trial's +1 STR on top; the skill a find
+        // taught and the subrace stay; the builder reopens
+        add("respec.brother_marrow_unmakes_the_choices", [=](Script& s)
+        {
+            AddBot(s, { FIGHTER, 3 });
+            Act(s, [](Ctx& c)
+            {
+                Player* p = Bot(c);
+                Sheet& sh = GetSheet(p);
+                sh.track = { CLASS_WIZARD, CLASS_WIZARD };
+                sh.subclass = "Evocation";
+                sh.picks.push_back("style:Defense");
+                sh.picks.push_back("feat1:Alert");
+                sh.picks.push_back("skill:Athletics");
+                sh.picks.push_back("boon:STR");
+                sh.build = "15,13,14,8,12,10^0^2^Soldier^Athletics,Intimidation";
+                EnsureKit(p);
+                p->ModifyMoney(20000);
+                sMsgs.clear();
+                std::string why;
+                Check(c, Respec(p, why), "done: " + why);
+                CheckEq(c, p->GetMoney(), 5000, "150 gp paid");
+                CheckEq(c, ClassPending(p), 2, "levels 2 and 3 to choose again");
+                Check(c, sh.subclass.empty() && !HasStyle(p, "Defense") && !HasFeat(p, "Alert"), "the choices gone");
+                bool skill = false, boon = false, subrace = false;
+                for (std::string const& k : sh.picks)
+                {
+                    skill |= k == "skill:Athletics";
+                    boon |= k == "boon:STR";
+                    subrace |= k.rfind("subrace:", 0) == 0;
+                }
+                Check(c, skill && boon && subrace, "the find's skill, the boon and the subrace kept");
+                CheckEq(c, sh.abil[STR], 18, "STR 15 + 2 + the boon's 1");
+                CheckEq(c, sh.abil[CON], 15, "CON 14 + 1");
+                Check(c, !sh.created && Saw("C^open"), "the builder reopens");
+                Check(c, !p->HasSpell(SPELL_MAGIC_MISSILE), "a fighter again until they choose");
+                HandlePick(p, "class^Rogue");
+                CheckEq(c, ClassLevel(p, CLASS_DND_ROGUE), 1, "level 2: a rogue");
+                Check(c, Saw("LP^class^3"), "then level 3's class");
+            });
+        });
+        add("respec.costs_coin", [=](Script& s)
+        {
+            AddBot(s, { FIGHTER, 2 });
+            Act(s, [](Ctx& c)
+            {
+                Player* p = Bot(c);
+                std::string why;
+                Check(c, !Respec(p, why) && !why.empty(), "no coin, no respec");
+                Check(c, GetSheet(p).created && ClassPending(p) == 0, "nothing undone");
             });
         });
         // Searing Blast (it was Repelling Blast's push): +2 to each beam, with Agonizing Blast's CHA; nobody moves
@@ -11797,6 +12057,33 @@ namespace
             });
             Expect(s, "and free to move", [](Ctx& c) { return !Bot(c)->HasUnitState(UNIT_STATE_ROOT); });
             Expect(s, "standing again: the pose gone", [](Ctx& c) { return !Bot(c)->HasUnitFlag2(UNIT_FLAG2_FEIGN_DEATH); });
+        });
+        // in a fight Help only steadies them: stable, still down; a potion or healing is what gets them up
+        add("down.help_in_a_fight_steadies_them_but_they_stay_down", [=](Script& s)
+        {
+            downSetup(s);
+            Act(s, [](Ctx& c) { Mob(c)->NearTeleportTo(Bot(c)->GetPositionX() + 30.f, Bot(c)->GetPositionY(),
+                Bot(c)->GetPositionZ(), 0.f); });     // (out of the way: it can't reach the downed fighter for a turn)
+            s.Until([](Ctx& c) { return IsTurnOf(Bot(c, 1)); }, "the wizard's turn", 30000);
+            Act(s, [](Ctx& c)
+            {
+                Player* a = Bot(c);
+                MoveBotTo(Bot(c, 1), a->GetPositionX() - 1.5f, a->GetPositionY());
+                CastAs(c, 1, SPELL_HELP, a);
+            });
+            s.Wait(700);
+            Expect(s, "Help works", [](Ctx& c) { return int(c.v["cast"]) == SPELL_CAST_OK; });
+            Expect(s, "stable, but still down at 1 HP", [](Ctx& c)
+            {
+                return BotC(c)->stable && IsDowned(Bot(c)) && Bot(c)->GetHealth() == 1;
+            });
+            ExpectSaw(s, "steadies");
+            Act(s, [](Ctx& c) { CastAs(c, 1, SPELL_HELP, Bot(c)); });
+            s.Wait(500);
+            Expect(s, "a second Help is refused: they're stable already", [](Ctx& c)
+            {
+                return int(c.v["cast"]) != SPELL_CAST_OK && SawBy(Bot(c, 1), "stable already");
+            });
         });
         add("down.help_is_only_for_the_downed", [=](Script& s)
         {
