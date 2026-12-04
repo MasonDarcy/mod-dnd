@@ -30,6 +30,10 @@
 #include "SpellScriptLoader.h"
 #include "StringFormat.h"
 #include "Random.h"
+#include "Config.h"
+#include "DBCStores.h"
+#include <fstream>
+#include <set>
 #include <cmath>
 #include <deque>
 
@@ -837,7 +841,7 @@ namespace Dnd
         // a ranged one - each their reaction
         if (hit && dmg > 0)
             if (Player* tp = target->ToPlayer())
-                if (Combatant* tcr = CombatantOf(tp->GetGUID()); tcr && !tcr->reactionUsed)
+                if (Combatant* tcr = CombatantOf(tp->GetGUID()); tcr && !tcr->reactionUsed && !CantReact(*tcr))
                 {
                     if (!melee && IsClass(tp, CLASS_MONK) && Level(tp) >= 3)
                     {
@@ -1133,6 +1137,8 @@ namespace Dnd
         ApplyDamage(d);
         return saved;
     }
+
+    uint32 const BOLT_DELAY_MS = 700;        // Call Lightning: the thunder, then the strike
 
     // ------------------------------------------------------------------ falling
     // 1d6 Bludgeoning for every 9 m fallen, 20d6 at most (5e's 1d6 a 3 m hit too hard among WoW's cliffs). It goes
@@ -4048,6 +4054,20 @@ namespace Dnd
                 else if (target->IsAlive())
                     caught.push_back(target);
                 Narrate(p, target, Acore::StringFormat("{} Lightning Bolt: a 30 m line - {} caught.", Who(p), caught.size()));
+                // the look: a beam the whole 30 m (to a wall, if one's nearer), drawn to a mark left at its end for a moment,
+                // and a blast on each creature in it
+                {
+                    Position end = p->GetFirstCollisionPosition(30.f, ang - p->GetOrientation());
+                    end.m_positionZ += 1.2f;
+                    if (TempSummon* mark = p->GetMap()->SummonCreature(NPC_BOLT_END, end, nullptr, 3000))
+                    {
+                        mark->SetFaction(35);
+                        mark->SetReactState(REACT_PASSIVE);
+                        p->CastSpell(mark, SPELL_VIS_BOLT_BEAM, true);
+                    }
+                    for (Unit* u : caught)
+                        p->CastSpell(u, SPELL_VIS_BOLT_HIT, true);
+                }
                 for (Unit* u : caught)
                     SaveForDamage(p, u, spell, DEX, Dice{ 5 + CastLevel(p, spell->Id, 3), 6, EvocationBonus(p) }, DMG_LIGHTNING, true,
                         "Lightning Bolt");
@@ -4485,6 +4505,186 @@ namespace Dnd
         return out;
     }
 
+    // Flaming Sphere's turn: it rolls up to 9 m toward the spot; the first foe it meets on the way (not one it was already
+    // touching, unless that's the one aimed at) is rammed - a DEX save against its fire - and it stops there
+    static void SphereRoll(Player* p, Position const& dest, SpellInfo const* spell)
+    {
+        Encounter* e = EncounterOf(p->GetGUID());
+        Combatant* c = e ? e->Find(p->GetGUID()) : nullptr;
+        Area* a = e ? SphereArea(*e, p->GetGUID()) : nullptr;
+        if (!c || !a)
+            return;
+        Position from = a->pos;
+        float want = from.GetExactDist2d(&dest);
+        float go = std::min(want, std::max(0.f, SPHERE_ROLL - c->sphereMoved));
+        float ang = from.GetAngle(&dest);
+        auto touching = [](Unit* u, Position const& at) { return u->GetExactDist2d(&at) <= 0.6f + AreaEdge(u); };
+        std::vector<Unit*> foes = CreaturesNear(p, from, SPHERE_ROLL + 12.f);
+        std::set<Unit*> already;
+        for (Unit* u : foes)
+            if (touching(u, from) && !touching(u, dest))
+                already.insert(u);
+        Unit* rammed = nullptr;
+        float t = 0.f;
+        while (!rammed && t < go)
+        {
+            t = std::min(go, t + 0.25f);
+            Position at(from.GetPositionX() + std::cos(ang) * t, from.GetPositionY() + std::sin(ang) * t, from.GetPositionZ());
+            for (Unit* u : foes)
+                if (!already.count(u) && touching(u, at))
+                {
+                    rammed = u;
+                    break;
+                }
+        }
+        float x = from.GetPositionX() + std::cos(ang) * t, y = from.GetPositionY() + std::sin(ang) * t, z = from.GetPositionZ() + 2.f;
+        p->UpdateAllowedPositionZ(x, y, z);
+        a->pos.Relocate(x, y, z);
+        c->sphereMoved = rammed ? SPHERE_ROLL : c->sphereMoved + t;    // (a ram stops it for the turn)
+        if (Creature* b = SphereOf(*e, p->GetGUID()))
+            b->GetMotionMaster()->MovePoint(0, x, y, z);
+        else
+            SyncVisuals(*e);
+        if (rammed)
+        {
+            Narrate(p, rammed, Acore::StringFormat("{}'s Flaming Sphere rolls {:.1f} m and slams into {}.", Who(p), t, Who(rammed)));
+            SaveForDamage(p, rammed, spell, DEX, Dice{ CastLevel(p, SPELL_FLAMING_SPHERE, 2), 6, 0 }, DMG_FIRE, true, "Flaming Sphere");
+        }
+        else
+            Narrate(p, nullptr, Acore::StringFormat("{}'s Flaming Sphere rolls {:.1f} m{}.", Who(p), t,
+                want > go + 0.05f ? " - as far as it goes this turn" : ""));
+        PushEconomy(p);
+    }
+
+    // Spirit Guardians strike a creature that starts its turn among them, or comes in among them on its turn - once a turn:
+    // a WIS save against 3d8 Radiant (half on a success), and it moves at half speed (starting there: the move is halved)
+    void GuardiansStrike(Player* owner, Unit* u, bool entering)
+    {
+        Combatant* uc = CombatantOf(u->GetGUID());
+        if (uc)
+            uc->guardiansHit = true;
+        Narrate(owner, u, Acore::StringFormat(entering ? "   {} comes in among {}'s spirit guardians." :
+            "   {} starts its turn among {}'s spirit guardians.", Who(u), Who(owner)));
+        owner->CastSpell(u, SPELL_VIS_GUARDIAN_SMITE, true);
+        SpellInfo const* info = sSpellMgr->GetSpellInfo(SPELL_SPIRIT_GUARDIANS);
+        SaveForDamage(owner, u, info, WIS, Dice{ CastLevel(owner, SPELL_SPIRIT_GUARDIANS, 3), 8, 0 }, DMG_RADIANT, true,
+            "Spirit Guardians");
+        if (uc && !entering)
+            uc->moveMax *= 0.5f;
+    }
+
+    // ------------------------------------------------------------------ gore
+    // A creature a player's spell kills (not a weapon, an arrow or a shove) bursts apart - big and obvious, not realistic
+    // (the user's wish): Death Knight's Corpse Explosion, a ghoul's burst, a bloody explosion and a splash of blood on the
+    // ground (VIS_GORE_BURST; the undead: a shower of bones, VIS_BONE_BURST), the killing spell's own mark on top (fire,
+    // lightning, frost, acid), and five pieces - flesh and bones - flung out on arcs to lie about for 45 s (tools/
+    // summons.py). Its body becomes a heap of bones: still there to loot, whole again when it respawns (the core puts its
+    // own look back). Elementals, constructs and the like just fall.
+    // how tall a creature stands: its model's geometry (CreatureModelData's geoBoxMaxZ, column 22 - the core doesn't load
+    // it, so it's read from the DBC once) at the creature's scales; the core's collision height (often a stock 2.03 m)
+    // only where that's missing
+    static float ModelHeight(Unit const* u)
+    {
+        static std::unordered_map<uint32, float> tops;
+        static bool loaded = false;
+        if (!loaded)
+        {
+            loaded = true;
+            std::string dir = sConfigMgr->GetOption<std::string>("DataDir", "./");
+            if (!dir.empty() && dir.back() != '/' && dir.back() != '\\')
+                dir += '/';
+            std::ifstream f(dir + "dbc/CreatureModelData.dbc", std::ios::binary);
+            char head[20];
+            if (f.read(head, 20) && std::string(head, 4) == "WDBC")
+            {
+                uint32 n, fields, size;
+                std::memcpy(&n, head + 4, 4);
+                std::memcpy(&fields, head + 8, 4);
+                std::memcpy(&size, head + 12, 4);
+                std::vector<char> rec(size);
+                for (uint32 i = 0; i < n && size >= 23 * 4 && f.read(rec.data(), size); ++i)
+                {
+                    uint32 id;
+                    float top;
+                    std::memcpy(&id, rec.data(), 4);
+                    std::memcpy(&top, rec.data() + 22 * 4, 4);
+                    tops[id] = top;
+                }
+            }
+        }
+        CreatureDisplayInfoEntry const* di = sCreatureDisplayInfoStore.LookupEntry(u->GetNativeDisplayId());
+        CreatureModelDataEntry const* md = di ? sCreatureModelDataStore.LookupEntry(di->ModelId) : nullptr;
+        auto it = md ? tops.find(md->Id) : tops.end();
+        if (it == tops.end() || !(it->second > 0.1f && it->second < 100.f))
+            return u->GetCollisionHeight();
+        return it->second * md->Scale * di->scale * u->GetObjectScale();
+    }
+
+    void SpellKillGore(DamageCtx const& d)
+    {
+        Creature* cr = d.victim ? d.victim->ToCreature() : nullptr;
+        Player* p = d.attacker ? d.attacker->ToPlayer() : nullptr;
+        if (!cr || !p || cr->IsAlive() || !cr->IsInWorld() || !d.spell || d.melee || IsAttackAction(d.spell->Id))
+            return;
+        uint32 type = cr->GetCreatureTemplate()->type;
+        if (type == CREATURE_TYPE_ELEMENTAL || type == CREATURE_TYPE_MECHANICAL || type == CREATURE_TYPE_TOTEM ||
+            type == CREATURE_TYPE_GAS_CLOUD || type == CREATURE_TYPE_NON_COMBAT_PET)
+            return;
+        bool dry = type == CREATURE_TYPE_UNDEAD;
+        // as big as the creature (its model's height): a kobold pops, an ogre blows apart - the looks come in three sizes
+        float height = ModelHeight(cr);          // (a kobold 1.2 m, a man 2.1, a wolf 1.7, an ogre 2.9)
+        int tier = height < 1.5f ? 0 : (height < 2.5f ? 1 : 2);
+        uint32 const sizeOffset[3] = { 6, 12, 0 };
+        float const sizeScale[3] = { 0.45f, 0.7f, 1.f };
+        uint32 off = sizeOffset[tier];
+        float size = sizeScale[tier];
+        Position at = cr->GetPosition();
+        p->CastSpell(at.GetPositionX(), at.GetPositionY(), at.GetPositionZ(),
+            (dry ? SPELL_VIS_BONE_BURST : SPELL_VIS_GORE_BURST) + off, true);
+        uint32 mark = d.type == DMG_FIRE ? SPELL_VIS_GORE_FIRE : (d.type == DMG_LIGHTNING || d.type == DMG_THUNDER) ?
+            SPELL_VIS_GORE_SHOCK : d.type == DMG_COLD ? SPELL_VIS_GORE_FROST : (d.type == DMG_ACID || d.type == DMG_POISON) ?
+            SPELL_VIS_GORE_ACID : 0;
+        if (mark)
+            p->CastSpell(at.GetPositionX(), at.GetPositionY(), at.GetPositionZ(), mark + off, true);
+        Narrate(p, cr, Acore::StringFormat("   {} bursts apart in {}!", Who(cr), dry ? "a shower of bones" :
+            d.type == DMG_COLD ? "a spray of frozen gore" : d.type == DMG_FIRE ? "a spray of burning gore" : "a spray of gore"));
+        // the pieces, flung out on arcs from where it stood (fewer, smaller and nearer from a small one)
+        static uint32 const flesh[] = { NPC_GORE_MEAT1, NPC_GORE_BONES, NPC_GORE_MEAT2, NPC_GORE_MEAT1, NPC_GORE_MEAT2 };
+        int pieces = 3 + tier;
+        for (int i = 0; i < pieces; ++i)
+        {
+            float ang = frand(0.f, 2.f * float(M_PI)), dist = frand(1.f, 3.f) * (0.6f + size * 0.5f);
+            float x = at.GetPositionX() + dist * std::cos(ang), y = at.GetPositionY() + dist * std::sin(ang);
+            float z = cr->GetMap()->GetHeight(cr->GetPhaseMask(), x, y, at.GetPositionZ() + 3.f);
+            if (z <= INVALID_HEIGHT || std::fabs(z - at.GetPositionZ()) > 4.f)
+                z = at.GetPositionZ();
+            Position from(at.GetPositionX(), at.GetPositionY(), at.GetPositionZ() + 0.8f, ang);
+            if (TempSummon* g = cr->GetMap()->SummonCreature(dry ? NPC_GORE_BONES : flesh[i], from, nullptr, 45000, cr))   // (its pieces: summoned by it)
+            {
+                g->SetFaction(35);
+                g->SetReactState(REACT_PASSIVE);
+                g->SetObjectScale(g->GetObjectScale() * size);
+                g->GetMotionMaster()->MoveJump(x, y, z, frand(6.f, 10.f), frand(5.f, 9.f));
+            }
+        }
+        // the body: a heap of bones, once the burst hides the change
+        ObjectGuid me = p->GetGUID(), body = cr->GetGUID();
+        p->m_Events.AddEventAtOffset([me, body]()
+        {
+            if (Player* pp = ObjectAccessor::FindPlayer(me))
+                if (Creature* c = ObjectAccessor::GetCreature(*pp, body); c && !c->IsAlive())
+                    c->SetDisplayId(DISPLAY_BONE_PILE);
+        }, Milliseconds(200));
+    }
+
+    Area Lasting(Encounter const& e, uint32 spell, Position const& pos, float radius, ObjectGuid owner, int rounds)
+    {
+        // turns take what time they take: the rounds end it (DndCombat.cpp EndAreasByRound), the hour is only a backstop
+        Area a{ spell, pos, radius, uint32(GameTime::GetGameTimeMS().count()) + 3600000u, owner };
+        a.untilRound = e.round + rounds;
+        return a;
+    }
+
     bool AreaTurnStart(Player* owner, Unit* u, uint32 spellId)
     {
         SpellInfo const* info = sSpellMgr->GetSpellInfo(spellId);
@@ -4529,10 +4729,7 @@ namespace Dnd
                     KnockProne(owner, u);
                 return false;
             case SPELL_SPIRIT_GUARDIANS:
-                Narrate(owner, u, Acore::StringFormat("   {} starts its turn among {}'s spirit guardians.", Who(u), Who(owner)));
-                SaveForDamage(owner, u, info, WIS, Dice{ CastLevel(owner, spellId, 3), 8, 0 }, DMG_RADIANT, true, "Spirit Guardians");
-                if (Combatant* uc = CombatantOf(u->GetGUID()))
-                    uc->moveMax *= 0.5f;
+                GuardiansStrike(owner, u, false);
                 return false;
             case SPELL_CREATE_BONFIRE:
                 Narrate(owner, u, Acore::StringFormat("   {} starts its turn in the bonfire.", Who(u)));
@@ -4606,11 +4803,17 @@ namespace Dnd
                 bool moved = false;
                 if (Encounter* e = EncounterOf(p->GetGUID()))
                 {
+                    int until = 0;
+                    for (Area const& o : e->areas)
+                        if (o.spellId == SPELL_MOONBEAM && o.owner == p->GetGUID())
+                            until = o.untilRound;
                     std::size_t before = e->areas.size();
                     e->areas.erase(std::remove_if(e->areas.begin(), e->areas.end(), [p](Area const& a)
                         { return a.spellId == SPELL_MOONBEAM && a.owner == p->GetGUID(); }), e->areas.end());
                     moved = e->areas.size() != before;
-                    Area a{ SPELL_MOONBEAM, dest, 1.5f, uint32(GameTime::GetGameTimeMS().count()) + 60000u, p->GetGUID() };
+                    Area a = Lasting(*e, SPELL_MOONBEAM, dest, 1.5f, p->GetGUID());
+                    if (until)
+                        a.untilRound = until;    // (moved, it keeps its minute)
                     e->areas.push_back(a);
                     SyncVisuals(*e);
                 }
@@ -4668,7 +4871,7 @@ namespace Dnd
                 uint32 id = spell->Id;
                 float r = id == SPELL_CLOUD_OF_DAGGERS ? 1.f : (id == SPELL_SLEET_STORM ? 9.f : 6.f);
                 if (Encounter* e = EncounterOf(p->GetGUID()))
-                    e->areas.push_back(Area{ id, dest, r, uint32(GameTime::GetGameTimeMS().count()) + 60000u, p->GetGUID() });
+                    e->areas.push_back(Lasting(*e, id, dest, r, p->GetGUID()));
                 char const* what = id == SPELL_CLOUD_OF_DAGGERS ? "a whirl of spectral daggers" : id == SPELL_STINKING_CLOUD ?
                     "a cloud of yellow, nauseating gas" : id == SPELL_HUNGER_OF_HADAR ? "a sphere of freezing blackness" :
                     "freezing rain and sleet";
@@ -4692,12 +4895,26 @@ namespace Dnd
             }
             case SPELL_CALL_LIGHTNING:
             {
-                int lvl = CastLevel(p, spell->Id, 3);
-                std::vector<Unit*> caught = CreaturesNear(p, dest, 1.5f);
-                Narrate(p, nullptr, Acore::StringFormat("{} Call Lightning: a bolt from the storm cloud - {} caught. (Again next turn, no "
-                    "slot, while you concentrate.)", Who(p), caught.size()));
-                for (Unit* u : caught)
-                    SaveForDamage(p, u, spell, DEX, Dice{ lvl, 10, 0 }, DMG_LIGHTNING, true, "Call Lightning");
+                // thunder first (the cast's own look); then the bolt comes down out of the sky on the spot - the damage
+                // with it, to whoever stands there then - and the torn clouds start to rain
+                Dice dice{ CastLevel(p, spell->Id, 3), 10, 0 };
+                Narrate(p, nullptr, Acore::StringFormat("{} Call Lightning: thunder cracks overhead... (Again next turn, no slot, while "
+                    "you concentrate.)", Who(p)));
+                ObjectGuid me = p->GetGUID();
+                Position at = dest;
+                p->m_Events.AddEventAtOffset([me, at, dice, spell]()
+                {
+                    Player* caster = ObjectAccessor::FindPlayer(me);
+                    if (!caster || !caster->IsInWorld())
+                        return;
+                    caster->CastSpell(at.GetPositionX(), at.GetPositionY(), at.GetPositionZ(), SPELL_VIS_SKY_BOLT, true);
+                    std::vector<Unit*> caught = CreaturesNear(caster, at, 1.5f);
+                    Narrate(caster, nullptr, Acore::StringFormat("   The bolt comes down out of the sky - {} caught.", caught.size()));
+                    for (Unit* u : caught)
+                        SaveForDamage(caster, u, spell, DEX, dice, DMG_LIGHTNING, true, "Call Lightning");
+                    if (!Test::IsBot(me) && BoltRain(caster))
+                        Narrate(caster, nullptr, "   The storm breaks: rain begins to fall.");
+                }, Milliseconds(BOLT_DELAY_MS));
                 break;
             }
             case SPELL_JUMP:
@@ -4809,12 +5026,21 @@ namespace Dnd
             case SPELL_FLAMING_SPHERE:
             {
                 bool sphere = spell->Id == SPELL_FLAMING_SPHERE;
+                if (Combatant* sc = sphere ? CombatantOf(p->GetGUID()) : nullptr; sc && sc->sphereTurn)
+                {
+                    SphereRoll(p, dest, spell);  // its turn: the cast rolls it
+                    break;
+                }
                 if (Encounter* e = EncounterOf(p->GetGUID()))
-                    e->areas.push_back(Area{ spell->Id, dest, 1.5f, uint32(GameTime::GetGameTimeMS().count()) + 60000u, p->GetGUID() });
+                {
+                    e->areas.push_back(Lasting(*e, spell->Id, dest, 1.5f, p->GetGUID()));
+                    if (sphere)
+                        SyncVisuals(*e);         // the ball of fire appears
+                }
                 std::vector<Unit*> caught = CreaturesNear(p, dest, 1.5f);
-                Narrate(p, nullptr, Acore::StringFormat("{} {}: {} - {} caught; whoever starts a turn {} it burns.", Who(p),
+                Narrate(p, nullptr, Acore::StringFormat("{} {}: {} - {} caught; whoever starts a turn {} it burns.{}", Who(p),
                     sphere ? "Flaming Sphere" : "Create Bonfire", sphere ? "a roaring ball of fire" : "a bonfire springs up", caught.size(),
-                    sphere ? "beside" : "in"));
+                    sphere ? "beside" : "in", sphere ? " It takes a turn after yours: roll it into them." : ""));
                 for (Unit* u : caught)
                     SaveForDamage(p, u, spell, DEX, sphere ? Dice{ CastLevel(p, spell->Id, 2), 6, 0 } : Dice{ CantripDice(p), 8, 0 }, DMG_FIRE, sphere,
                         sphere ? "Flaming Sphere" : "Create Bonfire");
@@ -4823,7 +5049,7 @@ namespace Dnd
             case SPELL_BLACK_TENTACLES:
             {
                 if (Encounter* e = EncounterOf(p->GetGUID()))
-                    e->areas.push_back(Area{ SPELL_BLACK_TENTACLES, dest, 6.f, uint32(GameTime::GetGameTimeMS().count()) + 60000u, p->GetGUID() });
+                    e->areas.push_back(Lasting(*e, SPELL_BLACK_TENTACLES, dest, 6.f, p->GetGUID()));
                 std::vector<Unit*> caught = CreaturesNear(p, dest, 6.f);
                 Narrate(p, nullptr, Acore::StringFormat("{} Black Tentacles: writhing ebony limbs fill the ground - {} caught.", Who(p), caught.size()));
                 for (Unit* u : caught)
@@ -4875,7 +5101,7 @@ namespace Dnd
             case SPELL_GREASE:
                 if (Encounter* e = EncounterOf(p->GetGUID()))
                 {
-                    e->areas.push_back({ SPELL_GREASE, dest, 3.6f, uint32(GameTime::GetGameTimeMS().count() + 60000) });
+                    e->areas.push_back(Lasting(*e, SPELL_GREASE, dest, 3.6f, ObjectGuid::Empty));
                     Narrate(p, nullptr, "   The ground is covered in grease: difficult terrain (double movement cost) for 1 minute.");
                 }
                 break;
@@ -4928,10 +5154,10 @@ namespace Dnd
                 break;
             case SPELL_SPIRIT_GUARDIANS:
                 if (Encounter* e = EncounterOf(p->GetGUID()))
-                    e->areas.push_back(Area{ SPELL_SPIRIT_GUARDIANS, p->GetPosition(), 4.5f,
-                        uint32(GameTime::GetGameTimeMS().count()) + 60000u, p->GetGUID() });
-                Narrate(p, nullptr, Acore::StringFormat("{} calls Spirit Guardians: within 4.5 m of them, a creature starting its turn saves "
-                    "(WIS) against {}d8 Radiant, and moves at half speed.", Who(p), CastLevel(p, spell->Id, 3)));
+                    e->areas.push_back(Lasting(*e, SPELL_SPIRIT_GUARDIANS, p->GetPosition(), 4.5f, p->GetGUID(), 100));   // (10 minutes)
+                Narrate(p, nullptr, Acore::StringFormat("{} calls Spirit Guardians: within 4.5 m of them, a creature that starts its turn "
+                    "there or comes in saves (WIS) against {}d8 Radiant, and moves at half speed. They last while {} concentrates.",
+                    Who(p), CastLevel(p, spell->Id, 3), Who(p)));
                 break;
             case SPELL_MASS_HEALING_WORD:
             case SPELL_PRAYER_OF_HEALING:
@@ -7336,6 +7562,7 @@ class spell_dnd_generic : public SpellScript
     bool fromScroll = false;                 // read from a scroll: no slot spent (the scroll is gone by AfterCast)
     int slotBefore = -1;                     // the slot this cast costs, decided before it takes up concentration
     bool freeDart = false;                   // Magic Missile: one more dart of a cast already paid for
+    bool sphereRoll = false;                 // Flaming Sphere cast on its own turn: it rolls, nothing is paid
     int dartLooks = 2;                       // Magic Missile: the extra darts the client is shown (Volley)
 
     SpellCastResult CheckCast()
@@ -7402,6 +7629,16 @@ class spell_dnd_generic : public SpellScript
                 Error(p, "They're stable already - healing or a potion gets them up.");
                 return SPELL_FAILED_DONT_REPORT;
             }
+        }
+        if (Combatant* sc = CombatantOf(p->GetGUID()); sc && sc->sphereTurn && IsTurnOf(p) && id != SPELL_END_TURN)
+        {
+            if (id != SPELL_FLAMING_SPHERE || GetCastItem())
+                Error(p, "Your Flaming Sphere's turn: cast Flaming Sphere at a spot to roll it there (free), or End Turn.");
+            else if (sc->sphereMoved >= SPHERE_ROLL - 0.05f)
+                Error(p, "The sphere has rolled as far as it goes this turn. End Turn.");
+            else
+                return SPELL_CAST_OK;
+            return SPELL_FAILED_DONT_REPORT;
         }
         if (id == SPELL_FLEE && fighting && IsTurnOf(p))
         {
@@ -7526,6 +7763,25 @@ class spell_dnd_generic : public SpellScript
             return;
         SpellInfo const* info = GetSpellInfo();
         Volley(caster, GetExplTargetUnit(), info->Id, info->Id == SPELL_MAGIC_MISSILE ? dartLooks : 2);
+        if (info->Id == SPELL_TIDAL_WAVE)        // a crest rolls in either side of the main wave: a wall of water (looks only)
+        {
+            if (WorldLocation const* d = GetExplTargetDest())
+            {
+                float side = caster->GetAngle(d) + float(M_PI) / 2.f;
+                for (float off : { 3.f, -3.f })
+                    caster->CastSpell(d->GetPositionX() + off * std::cos(side), d->GetPositionY() + off * std::sin(side), d->GetPositionZ(),
+                        SPELL_VIS_TIDAL_CREST, true);
+            }
+        }
+        if (info->Id == SPELL_FIREBALL)          // its molten heart flies inside it, on the same arc (looks only)
+        {
+            WorldLocation const* d = GetExplTargetDest();
+            Unit* t = GetExplTargetUnit();
+            if (d)
+                caster->CastSpell(d->GetPositionX(), d->GetPositionY(), d->GetPositionZ(), SPELL_VIS_FIREBALL_CORE, true);
+            else if (t)
+                caster->CastSpell(t->GetPositionX(), t->GetPositionY(), t->GetPositionZ(), SPELL_VIS_FIREBALL_CORE, true);
+        }
         if (Player* p = caster->ToPlayer())
         {
             ActionInfo const* a = GetAction(info->Id);
@@ -7535,8 +7791,8 @@ class spell_dnd_generic : public SpellScript
                 --me->extraAttacks;              // the second swing of an Attack action already taken
                 PushEconomy(p);
             }
-            else if (a && freeDart)
-                PushEconomy(p);                  // (one more dart: nothing to pay)
+            else if (a && (freeDart || sphereRoll))
+                PushEconomy(p);                  // (one more dart, or the sphere's roll: nothing to pay)
             else if (a && info->Id == SPELL_ATTACK && me && me->actionUsed && me->gwmReady && !me->bonusUsed)
             {
                 me->bonusUsed = true;            // Great Weapon Master's attack
@@ -7582,7 +7838,7 @@ class spell_dnd_generic : public SpellScript
                     info->Id == SPELL_SLEET_STORM || info->Id == SPELL_CREATE_BONFIRE || info->Id == SPELL_FLAMING_SPHERE ||
                     info->Id == SPELL_THUNDER_STEP || info->Id == SPELL_BLACK_TENTACLES || info->Id == SPELL_DIMENSION_DOOR)
                     ResolveDest(p, *dest, info);
-            if (a && a->slotLevel >= 1 && !freeDart)
+            if (a && a->slotLevel >= 1 && !freeDart && !sphereRoll)
                 WildSurge(p);                    // a wild sorcerer's magic may surge
             if (info->Id == SPELL_MAGIC_MISSILE && me && me->dartsLeft > 0)
                 Dnd::Log(p, Acore::StringFormat("|cffb48cff{} dart{} left:|r cast Magic Missile again at any target (free), or "
@@ -7622,7 +7878,10 @@ class spell_dnd_generic : public SpellScript
             }
             if (GetSpellInfo()->Id == SPELL_MAGIC_MISSILE)
                 freeDart = TakeDart(p, GetExplTargetUnit(), GetCastItem() != nullptr, dartLooks);
-            if (IsSpellAction(GetSpellInfo()->Id) && !freeDart)
+            if (GetSpellInfo()->Id == SPELL_FLAMING_SPHERE)
+                if (Combatant* sc = CombatantOf(p->GetGUID()); sc && sc->sphereTurn)
+                    sphereRoll = true;
+            if (IsSpellAction(GetSpellInfo()->Id) && !freeDart && !sphereRoll)
                 TakeMeta(p, GetSpellInfo()->Id);
             if (GetCastItem() && IsSpellAction(GetSpellInfo()->Id))
                 if (ActionInfo const* sa = GetAction(GetSpellInfo()->Id))
@@ -7642,7 +7901,7 @@ class spell_dnd_generic : public SpellScript
             // a concentration spell: the one you held ends, this one begins
             if (IsConcentrationSpell(GetSpellInfo()->Id) && !CombatantOf(p->GetGUID()))
                 NotePreConcentration(p, GetSpellInfo()->Id);  // (outside a fight: what a buff cast before one checks)
-            if (IsConcentrationSpell(GetSpellInfo()->Id))
+            if (IsConcentrationSpell(GetSpellInfo()->Id) && !sphereRoll)
                 if (Combatant* me = CombatantOf(p->GetGUID()))
                 {
                     // (Hex cast again moves the hex: the same concentration, and a free move stays free)

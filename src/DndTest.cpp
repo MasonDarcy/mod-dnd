@@ -487,6 +487,15 @@ namespace
         s.Until([](Ctx& c) { return IsTurnOf(Bot(c)); }, "the bot's first turn", 6000);
     }
 
+    // a slow missile (Fireball's lob, 12 m/s): its hit lands after the flight, up to 20 m of it
+    int FlightWait(uint32 spell)
+    {
+        SpellInfo const* si = sSpellMgr->GetSpellInfo(spell);
+        if (spell == SPELL_CALL_LIGHTNING)
+            return 900;                          // (the thunder, then the strike from the sky)
+        return si && si->Speed > 0.f && si->Speed < 15.f ? int(20.f / si->Speed * 1000.f) : 0;
+    }
+
     // cast at a creature (target >= 0), at the bot itself (-1)
     void Cast(Script& s, uint32 spell, int target = 0)
     {
@@ -502,7 +511,7 @@ namespace
             c.v["cast"] = float(p->CastSpell(t, spell, false));
         });
         s.Until([](Ctx& c) { return !Bot(c)->IsNonMeleeSpellCast(true, false, true, false, false); }, "the cast to finish", 8000);
-        s.Wait(700);
+        s.Wait(700 + FlightWait(spell));
     }
 
     // a ground-targeted cast at an offset from the bot
@@ -523,7 +532,7 @@ namespace
             c.v["cast"] = float(p->CastSpell(x, y, Ground(p->GetMap(), x, y), spell, false));
         });
         s.Until([](Ctx& c) { return !Bot(c)->IsNonMeleeSpellCast(true, false, true, false, false); }, "the cast to finish", 8000);
-        s.Wait(700);
+        s.Wait(700 + FlightWait(spell));
     }
 
     // End Turn, let the creatures act, and wait for the bot's next turn (the dice go back to random unless keepRig)
@@ -536,6 +545,8 @@ namespace
             Player* p = Bot(c);
             Prep(p, SPELL_END_TURN);
             p->CastSpell(p, SPELL_END_TURN, false);
+            if (Combatant* bc = CombatantOf(p->GetGUID()); bc && bc->sphereTurn)
+                EndTurn(p);                      // (and the Flaming Sphere's turn after it)
         });
         s.Until([](Ctx& c) { return !IsTurnOf(Bot(c)); }, "the turn to pass", 3000);
         s.Until([](Ctx& c) { return IsTurnOf(Bot(c)); }, "the bot's next turn", 30000);
@@ -1775,6 +1786,30 @@ namespace
             ExpectCastOk(s);
             ExpectSaw(s, "makes an Opportunity Attack");
         });
+        // an incapacitated creature takes no reactions: stunned, held or asleep, it lets you walk (jump) away
+        for (int k = 0; k < 3; ++k)
+            add(Acore::StringFormat("common.no_opportunity_attack_from_the_{}", k == 0 ? "stunned" : (k == 1 ? "held" : "sleeping")),
+                [=](Script& s)
+            {
+                AddBot(s, { FIGHTER, 3, "", { "style:Defense" } });
+                AddMob(s, {});
+                StartFight(s);
+                Act(s, [k](Ctx& c)
+                {
+                    Combatant* mc = MobC(c);
+                    if (k == 0)
+                        mc->stunned = 1;
+                    else if (k == 1)
+                        mc->held = true;
+                    else
+                        mc->asleep = true;
+                });
+                CastAt(s, SPELL_JUMP, -4.f, 0.f);
+                ExpectCastOk(s);
+                ExpectSaw(s, "jumps");
+                ExpectNotSaw(s, "Opportunity Attack");
+                Expect(s, "its reaction is still unspent", [](Ctx& c) { return !MobC(c)->reactionUsed; });
+            });
         add("common.a_jump_after_disengage_goes_free", [=](Script& s)
         {
             AddBot(s, { FIGHTER, 3, "", { "style:Defense" } });
@@ -2207,6 +2242,61 @@ namespace
             ExpectDrop(s, 5, 0, "1d10 (5)");
             Expect(s, "a cantrip uses no slot", [](Ctx& c) { return GetSheet(Bot(c)).slotsUsed[1] == 0; });
             Expect(s, "it costs the Action", [](Ctx& c) { return BotC(c)->actionUsed; });
+        });
+        // a creature a spell kills bursts apart: pieces flung about, the body a heap of bones (still there to loot)
+        add("gore.a_spell_kill_bursts_the_body", [=](Script& s)
+        {
+            AddBot(s, wiz1);
+            AddMob(s, { 8.f, 0.f });
+            StartFight(s);
+            Act(s, [](Ctx& c) { Mob(c)->SetHealth(3); });
+            Rig(s, { 15, 15 }, 5);
+            Cast(s, SPELL_FIRE_BOLT);
+            ExpectCastOk(s);
+            s.Wait(500);
+            Expect(s, "it's dead, and its body a heap of bones", [](Ctx& c)
+                { return !Mob(c)->IsAlive() && Mob(c)->GetDisplayId() == DISPLAY_BONE_PILE; });
+            Expect(s, "the pieces lie about", [](Ctx& c)
+            {
+                std::list<Creature*> bits;
+                for (uint32 e : { NPC_GORE_MEAT1, NPC_GORE_MEAT2, NPC_GORE_BONES })
+                    Mob(c)->GetCreatureListWithEntryInGrid(bits, e, 15.f);
+                bits.remove_if([&c](Creature* b) { return !b->IsSummon() || b->ToTempSummon()->GetSummonerGUID() != Mob(c)->GetGUID(); });
+                return bits.size() >= 4;      // (a troll, medium: four pieces)
+            });
+        });
+        // as big as the creature: a small one's burst and pieces are the small ones (its model under 1.5 m tall)
+        add("gore.a_small_creature_pops_small", [=](Script& s)
+        {
+            AddBot(s, wiz1);
+            AddMob(s, { 8.f, 0.f });
+            StartFight(s);
+            Act(s, [](Ctx& c) { Mob(c)->SetObjectScale(0.5f); Mob(c)->SetHealth(3); });
+            Rig(s, { 15, 15 }, 5);
+            Cast(s, SPELL_FIRE_BOLT);
+            ExpectCastOk(s);
+            s.Wait(500);
+            Expect(s, "three pieces, at under half the size", [](Ctx& c)
+            {
+                std::list<Creature*> bits;
+                for (uint32 e : { NPC_GORE_MEAT1, NPC_GORE_MEAT2, NPC_GORE_BONES })
+                    Mob(c)->GetCreatureListWithEntryInGrid(bits, e, 15.f);
+                bits.remove_if([&c](Creature* b) { return !b->IsSummon() || b->ToTempSummon()->GetSummonerGUID() != Mob(c)->GetGUID(); });
+                return bits.size() == 3 && std::all_of(bits.begin(), bits.end(), [](Creature* b) { return b->GetObjectScale() < 0.8f; });
+            });
+        });
+        // a weapon kill doesn't (the blood of a blow is all)
+        add("gore.a_sword_kill_leaves_the_body", [=](Script& s)
+        {
+            AddBot(s, { FIGHTER, 1 });
+            AddMob(s, { 1.5f, 0.f });
+            StartFight(s);
+            Act(s, [](Ctx& c) { Mob(c)->SetHealth(1); });
+            Rig(s, { 15 }, 5);
+            Cast(s, SPELL_ATTACK);
+            s.Wait(500);
+            Expect(s, "it's dead, and still itself", [](Ctx& c)
+                { return !Mob(c)->IsAlive() && Mob(c)->GetDisplayId() != DISPLAY_BONE_PILE; });
         });
         add("wizard.fire_bolt_crit", [=](Script& s)
         {
@@ -2667,6 +2757,35 @@ namespace
             ExpectCastOk(s);
             ExpectDrop(s, 8, 0, "on the line: 8d6 all 1s");
             ExpectDrop(s, 0, 1, "6 m off the line: untouched");
+            Expect(s, "the beam's end mark stands out along the line, past the target", [](Ctx& c)
+            {
+                Creature* mark = Bot(c)->FindNearestCreature(NPC_BOLT_END, 40.f);
+                return mark && Bot(c)->GetExactDist2d(mark) > 10.f;
+            });
+            s.Wait(3500);
+            Expect(s, "and it's gone again", [](Ctx& c) { return !Bot(c)->FindNearestCreature(NPC_BOLT_END, 40.f); });
+        });
+        // Call Lightning: the thunder comes first - nothing is hurt until the bolt comes down out of the sky (0.7 s on)
+        add("druid.call_lightning_thunder_then_the_strike", [=](Script& s)
+        {
+            AddBot(s, { DRUID, 5 });
+            MobOpt stuck{ 8.f, 0.f };
+            stuck.st.speed = 0.f;
+            AddMob(s, stuck);
+            StartFight(s);
+            Rig(s, {}, 1);
+            Act(s, [](Ctx& c)
+            {
+                Player* p = Bot(c);
+                Remember(c);
+                Prep(p, SPELL_CALL_LIGHTNING);
+                c.v["cast"] = float(p->CastSpell(Mob(c)->GetPositionX(), Mob(c)->GetPositionY(), Mob(c)->GetPositionZ(),
+                    SPELL_CALL_LIGHTNING, false));
+            });
+            s.Wait(250);
+            ExpectDrop(s, 0, 0, "the thunder: not yet");
+            s.Wait(900);
+            ExpectDrop(s, 3, 0, "the strike: 3d10 all 1s");
         });
         add("wizard.arcane_recovery", [=](Script& s)
         {
@@ -4358,6 +4477,17 @@ namespace
                 }
                 return Bot(c)->GetLevel() == 6 && spells > 30 && classes > 20 && items > 15 && Saw("JD");
             });
+            Expect(s, "the wizard's spellbook is on it too: Magic Missile, Fireball, Lightning Bolt", [](Ctx& c)
+            {
+                std::set<uint32> want = { SPELL_MAGIC_MISSILE, SPELL_FIREBALL, SPELL_LIGHTNING_BOLT };
+                for (std::string const& m : MsgsBy(Bot(c), "JE^"))
+                {
+                    std::vector<std::string> f = Split(m, '^');
+                    if (f.size() > 6 && f[2] == "spell")
+                        want.erase(uint32(std::strtoul(f[5].c_str(), nullptr, 10)));
+                }
+                return want.empty();
+            });
             Act(s, [](Ctx& c)
             {
                 int idx = -1;                        // Moonbeam: a druid's
@@ -4412,6 +4542,44 @@ namespace
                 return IsClass(Bot(c), CLASS_WIZARD) && Bot(c)->GetLevel() == 1 && !Bot(c)->HasSpell(SPELL_MOONBEAM) &&
                     !InCombat(Bot(c)) && !InJig(Bot(c)) && Saw("JX");
             });
+        });
+        // a spellbook spell picked on the jig: a wizard with it on button 1, and it goes off at a sparring partner
+        add("jig.fireball_from_the_spellbook", [=](Script& s)
+        {
+            AddBot(s, wiz1);
+            Act(s, [](Ctx& c)
+            {
+                sMsgs.clear();
+                OpenJig(Bot(c), false);
+                int idx = -1;
+                for (std::string const& m : MsgsBy(Bot(c), "JE^"))
+                {
+                    std::vector<std::string> f = Split(m, '^');
+                    if (f.size() > 6 && f[5] == std::to_string(uint32(SPELL_FIREBALL)))
+                        idx = std::atoi(f[1].c_str());
+                }
+                Check(c, idx >= 0, "Fireball is on the list");
+                JigMessage(Bot(c), Acore::StringFormat("ready^{}", idx));
+            });
+            s.Until([](Ctx& c) { return IsTurnOf(Bot(c)); }, "the jig's fight to open with the bot's turn", 6000);
+            Act(s, [](Ctx& c)
+            {
+                Player* p = Bot(c);
+                Check(c, IsClass(p, CLASS_WIZARD) && p->HasSpell(SPELL_FIREBALL), "a wizard who has Fireball");
+                Unit* t = nullptr;
+                if (Encounter* e = EncounterOf(p->GetGUID()))
+                    for (Combatant const& o : e->order)
+                        if (!o.player && IsJigDummy(o.guid))
+                            t = e->GetUnit(o);
+                Check(c, t != nullptr, "a sparring partner to aim at");
+                if (!t)
+                    return;
+                Prep(p, SPELL_FIREBALL);
+                c.v["cast"] = float(p->CastSpell(t->GetPositionX(), t->GetPositionY(), t->GetPositionZ(), SPELL_FIREBALL, false));
+            });
+            ExpectCastOk(s);
+            Expect(s, "a 3rd-level slot spent", [](Ctx& c) { return GetSheet(Bot(c)).slotsUsed[3] == 1; });
+            Act(s, [](Ctx& c) { LeaveJig(Bot(c), false); });
         });
         add("visuals.conditions_areas_and_the_hover_preview", [=](Script& s)
         {
@@ -4785,6 +4953,15 @@ namespace
             Rig(s, { 15, 15 }, 4);
             Cast(s, SPELL_CHROMATIC_FIRE);
             ExpectDrop(s, 6, 0, "fire 12, drenched: 6");
+        });
+        // Call Lightning brings the rain to a clear sky (a bot's own bolt never does - this is the hook itself), not to snow
+        add("weather.a_bolt_brings_rain_but_not_to_snow", [=](Script& s)
+        {
+            AddBot(s, wiz1);
+            weather(s, WEATHER_CLEAR);
+            Expect(s, "a clear sky: the bolt brings a drizzle", [](Ctx& c) { return BoltRain(Bot(c)) && WeatherAt(Bot(c)) == WEATHER_DRIZZLE; });
+            weather(s, WEATHER_SNOWFALL);
+            Expect(s, "snowing: it stays snow", [](Ctx& c) { return !BoltRain(Bot(c)) && WeatherAt(Bot(c)) == WEATHER_SNOWFALL; });
         });
         add("weather.snowfall_slows_a_gnome", [=](Script& s)
         {
@@ -7875,6 +8052,85 @@ namespace
             NextTurn(s, true);
             ExpectDrop(s, 2, 0, "and at its turn start");
         });
+        // the sphere is a ball of fire you can see, with a turn of its own after its caster's: a recast then rolls it 9 m
+        // for nothing, and the first foe it meets takes the save (2d6 fire, a 1 fails); it stops there
+        add("spells3.flaming_sphere_has_a_turn_and_rams", [=](Script& s)
+        {
+            AddBot(s, { WIZ, 3 });
+            AddMob(s, stuckAt(8.f));
+            StartFight(s);
+            Rig(s, {}, 1);
+            CastAt(s, SPELL_FLAMING_SPHERE, 2.f, 0.f);
+            ExpectCastOk(s);
+            Expect(s, "a ball of fire stands where it was cast", [](Ctx& c)
+            {
+                Creature* b = SphereOf(*Enc(c), Bot(c)->GetGUID());
+                return b && b->GetEntry() == NPC_FLAMING_SPHERE && b->HasAura(SPELL_FLAME_SPHERE_LOOK) &&
+                    b->GetExactDist2d(c.v["fromx"] + 2.f, c.v["fromy"]) < 1.f;
+            });
+            ExpectEq(s, "one level-2 slot spent", [](Ctx& c) { return double(GetSheet(Bot(c)).slotsUsed[2]); }, 1);
+            Act(s, [](Ctx& c) { EndTurn(Bot(c)); });
+            Expect(s, "End Turn: the sphere's turn, still the bot's to play", [](Ctx& c)
+            {
+                return IsTurnOf(Bot(c)) && CombatantOf(Bot(c)->GetGUID())->sphereTurn;
+            });
+            Cast(s, SPELL_FIRE_BOLT);
+            ExpectRefused(s, "Flaming Sphere's turn");
+            Act(s, [](Ctx& c) { Remember(c); });
+            Rig(s, {}, 1);
+            CastAt(s, SPELL_FLAMING_SPHERE, 8.f, 0.f);
+            ExpectCastOk(s);
+            ExpectDrop(s, 2, 0, "rammed: 2d6 Fire (1 + 1)");
+            ExpectEq(s, "no slot for the roll", [](Ctx& c) { return double(GetSheet(Bot(c)).slotsUsed[2]); }, 1);
+            ExpectEq(s, "the ram stops it for the turn", [](Ctx& c) { return double(CombatantOf(Bot(c)->GetGUID())->sphereMoved); },
+                double(SPHERE_ROLL));
+            Expect(s, "it stopped against the creature, not in it", [](Ctx& c)
+            {
+                float d = SphereArea(*Enc(c), Bot(c)->GetGUID())->pos.GetExactDist2d(Mob(c));
+                return d > 0.3f && d < 0.6f + AreaEdge(Mob(c)) + 0.05f;
+            });
+            Expect(s, "it's still concentrating on it", [](Ctx& c)
+            {
+                return CombatantOf(Bot(c)->GetGUID())->concentration == SPELL_FLAMING_SPHERE;
+            });
+            CastAt(s, SPELL_FLAMING_SPHERE, 8.f, 2.f);
+            ExpectRefused(s, "as far as it goes");
+            Act(s, [](Ctx& c) { Remember(c); });
+            Act(s, [](Ctx& c) { EndTurn(Bot(c)); });
+            s.Until([](Ctx& c) { return IsTurnOf(Bot(c)); }, "the bot's next turn", 30000);
+            ExpectDrop(s, 2, 0, "and it burns at the creature's turn start");
+            Expect(s, "a new turn: the bot's own again", [](Ctx& c) { return !CombatantOf(Bot(c)->GetGUID())->sphereTurn; });
+        });
+        add("spells3.flaming_sphere_rolls_9_m_and_goes_with_concentration", [=](Script& s)
+        {
+            AddBot(s, { WIZ, 3 });
+            AddMob(s, stuckAt(-10.f));
+            StartFight(s);
+            Rig(s, {}, 1);
+            CastAt(s, SPELL_FLAMING_SPHERE, 0.f, 2.f);
+            ExpectCastOk(s);
+            Act(s, [](Ctx& c) { EndTurn(Bot(c)); });
+            CastAt(s, SPELL_FLAMING_SPHERE, 0.f, 16.f);
+            ExpectCastOk(s);
+            ExpectEq(s, "it rolls 9 m of the 14 asked", [](Ctx& c)
+            {
+                return double(SphereArea(*Enc(c), Bot(c)->GetGUID())->pos.GetExactDist2d(c.v["fromx"], c.v["fromy"] + 2.f));
+            }, 9.0, 0.1);
+            s.Wait(2000);
+            Expect(s, "the ball of fire rolls after it", [](Ctx& c)
+            {
+                Creature* b = SphereOf(*Enc(c), Bot(c)->GetGUID());
+                return b && b->GetExactDist2d(&SphereArea(*Enc(c), Bot(c)->GetGUID())->pos) < 1.f;
+            });
+            Act(s, [](Ctx& c) { EndConcentration(Bot(c), " - a test"); });
+            s.Wait(800);
+            Expect(s, "concentration gone: the ball of fire is gone", [](Ctx& c)
+            {
+                return !SphereArea(*Enc(c), Bot(c)->GetGUID()) && !SphereOf(*Enc(c), Bot(c)->GetGUID());
+            });
+            Act(s, [](Ctx& c) { EndTurn(Bot(c)); });
+            Expect(s, "no sphere: End Turn passes the turn", [](Ctx& c) { return !IsTurnOf(Bot(c)); });
+        });
         add("spells3.ray_of_enfeeblement_halves_its_blows", [=](Script& s)
         {
             AddBot(s, { WIZ, 3 });
@@ -8820,7 +9076,66 @@ namespace
             Act(s, [](Ctx& c) { Remember(c); });
             Rig(s, {}, 1);
             NextTurn(s, true);
-            ExpectDrop(s, 3, 0, "its turn starts beside the cleric: 3d8 Radiant (three 1s)");
+            ExpectDrop(s, 3, 0, "its turn starts beside the cleric: 3d8 Radiant (three 1s) - once, not again as it acts");
+            Expect(s, "they last while the cleric concentrates (not a minute of real time)", [](Ctx& c)
+            {
+                for (Area const& a : EncounterOf(Bot(c)->GetGUID())->areas)
+                    if (a.spellId == SPELL_SPIRIT_GUARDIANS)
+                        return a.untilRound == EncounterOf(Bot(c)->GetGUID())->round + 99;   // (cast a round ago: 100 rounds)
+                return false;
+            });
+            Act(s, [](Ctx& c) { EndConcentration(Bot(c), " - a test"); });
+            Expect(s, "and go when concentration ends", [](Ctx& c)
+            {
+                for (Area const& a : EncounterOf(Bot(c)->GetGUID())->areas)
+                    if (a.spellId == SPELL_SPIRIT_GUARDIANS)
+                        return false;
+                return true;
+            });
+        });
+        // a minute is 10 rounds, however long the turns take: the area ends as the 10th round after its casting begins, and
+        // the concentration with it
+        add("spells2.a_lasting_area_ends_after_ten_rounds", [=](Script& s)
+        {
+            AddBot(s, { WIZ, 3 });
+            AddMob(s, stuckAt(12.f));
+            StartFight(s);
+            CastAt(s, SPELL_CLOUD_OF_DAGGERS, 12.f, 0.f);
+            ExpectCastOk(s);
+            Expect(s, "the daggers: until 10 rounds on", [](Ctx& c)
+            {
+                for (Area const& a : Enc(c)->areas)
+                    if (a.spellId == SPELL_CLOUD_OF_DAGGERS)
+                        return a.untilRound == Enc(c)->round + 10;
+                return false;
+            });
+            Act(s, [](Ctx& c) { Enc(c)->round += 8; });   // (the 9th round after: still there through it)
+            NextTurn(s);
+            Expect(s, "round 9 on: still there", [](Ctx& c)
+            {
+                return BotC(c)->concentration == SPELL_CLOUD_OF_DAGGERS && std::any_of(Enc(c)->areas.begin(), Enc(c)->areas.end(),
+                    [](Area const& a) { return a.spellId == SPELL_CLOUD_OF_DAGGERS; });
+            });
+            NextTurn(s);
+            Expect(s, "round 10 on: gone, and the concentration with it", [](Ctx& c)
+            {
+                return BotC(c)->concentration == 0 && std::none_of(Enc(c)->areas.begin(), Enc(c)->areas.end(),
+                    [](Area const& a) { return a.spellId == SPELL_CLOUD_OF_DAGGERS; });
+            });
+        });
+        // 5e: a creature that comes in among the guardians on its turn is struck then (once), not only at its turn's start
+        add("cleric.spirit_guardians_strike_one_coming_in", [=](Script& s)
+        {
+            AddBot(s, { CLERIC, 5 });
+            AddMob(s, { 9.f, 0.f });
+            StartFight(s);
+            Cast(s, SPELL_SPIRIT_GUARDIANS, -1);
+            ExpectCastOk(s);
+            Act(s, [](Ctx& c) { Remember(c); });
+            Rig(s, {}, 1);
+            NextTurn(s, true);
+            Expect(s, "it walked in to the cleric", [](Ctx& c) { return Mob(c)->GetExactDist2d(Bot(c)) < 4.5f; });
+            ExpectDrop(s, 3, 0, "coming in: 3d8 Radiant (three 1s), once");
         });
         add("cleric.tempest_wrath_of_the_storm", [=](Script& s)
         {

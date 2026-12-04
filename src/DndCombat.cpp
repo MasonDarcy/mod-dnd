@@ -13,6 +13,7 @@
 #include "DatabaseEnv.h"
 #include "GameGraveyard.h"
 #include "Creature.h"
+#include "TemporarySummon.h"
 #include "GameTime.h"
 #include "Map.h"
 #include "MapMgr.h"
@@ -29,6 +30,7 @@
 #include <algorithm>
 #include <cmath>
 #include <map>
+#include <set>
 
 namespace Dnd
 {
@@ -222,14 +224,17 @@ namespace Dnd
             Send(p, "E^0");
             return;
         }
-        Send(p, Acore::StringFormat("E^1^{}^{}^{}^{}^{:.1f}^{:.1f}^{}", IsTurnOf(p) ? 1 : 0,
+        bool sphere = c->sphereTurn && IsTurnOf(p);
+        Send(p, Acore::StringFormat("E^1^{}^{}^{}^{}^{:.1f}^{:.1f}^{}^{}", IsTurnOf(p) ? 1 : 0,
             (!c->actionUsed || c->extraAttacks > 0 || (c->gwmReady && !c->bonusUsed)) ? 1 : 0, (!c->bonusUsed || c->bonusExtra) ? 1 : 0,
-            c->reactionUsed ? 0 : 1, c->moved, c->moveMax, c->dartsLeft));
+            c->reactionUsed ? 0 : 1, sphere ? c->sphereMoved : c->moved, sphere ? SPHERE_ROLL : c->moveMax, c->dartsLeft, sphere ? 1 : 0));
     }
 
     // ------------------------------------------------------------------ what you can see
     // a lasting area's patch on the ground: (encounter, area spell, owner, where) -> the dynamic object showing it
     static std::map<std::tuple<uint32, uint32, uint64, int, int>, ObjectGuid> sGround;
+
+    static void EndAreasByRound(Encounter& e);
 
     static uint32 GroundVisual(uint32 spell)
     {
@@ -241,9 +246,70 @@ namespace Dnd
             case SPELL_HUNGER_OF_HADAR:   return GROUND_HUNGER_OF_HADAR;
             case SPELL_SLEET_STORM:       return GROUND_SLEET_STORM;
             case SPELL_CREATE_BONFIRE:    return GROUND_BONFIRE;
-            case SPELL_FLAMING_SPHERE:    return GROUND_FLAMING_SPHERE;
             case SPELL_BLACK_TENTACLES:   return GROUND_BLACK_TENTACLES;
             default:                      return 0;
+        }
+    }
+
+    // Flaming Sphere's ball of fire: (encounter, owner) -> the creature that shows it (it rolls where the area goes)
+    static std::map<std::pair<uint32, uint64>, ObjectGuid> sSpheres;
+
+    Area* SphereArea(Encounter& e, ObjectGuid owner)
+    {
+        for (Area& a : e.areas)
+            if (a.spellId == SPELL_FLAMING_SPHERE && a.owner == owner && a.expiresMs > Now())
+                return &a;
+        return nullptr;
+    }
+
+    Creature* SphereOf(Encounter& e, ObjectGuid owner)
+    {
+        auto itr = sSpheres.find({ e.id, owner.GetRawValue() });
+        Player* o = ObjectAccessor::FindPlayer(owner);
+        return itr == sSpheres.end() || !o ? nullptr : ObjectAccessor::GetCreature(*o, itr->second);
+    }
+
+    static void DespawnSphere(Unit* anyone, ObjectGuid g)
+    {
+        if (anyone)
+            if (Creature* b = ObjectAccessor::GetCreature(*anyone, g))
+                b->DespawnOrUnsummon();
+    }
+
+    // every Flaming Sphere area has its ball of fire, and a ball whose area has gone goes with it
+    static void SyncSpheres(Encounter& e, Unit* anyone)
+    {
+        std::set<std::pair<uint32, uint64>> live;
+        for (Area const& a : e.areas)
+        {
+            if (a.spellId != SPELL_FLAMING_SPHERE)
+                continue;
+            auto key = std::make_pair(e.id, a.owner.GetRawValue());
+            live.insert(key);
+            if (SphereOf(e, a.owner))
+                continue;
+            Player* o = ObjectAccessor::FindPlayer(a.owner);
+            if (!o || !o->IsInWorld())
+                continue;
+            if (TempSummon* b = o->GetMap()->SummonCreature(NPC_FLAMING_SPHERE, a.pos))
+            {
+                b->SetFaction(35);
+                b->SetReactState(REACT_PASSIVE);
+                b->SetWalk(false);
+                b->SetSpeedRate(MOVE_RUN, 0.9f);     // it rolls, not quite at a run
+                b->AddAura(SPELL_FLAME_SPHERE_LOOK, b);
+                sSpheres[key] = b->GetGUID();
+            }
+        }
+        for (auto itr = sSpheres.begin(); itr != sSpheres.end();)
+        {
+            if (itr->first.first != e.id || live.count(itr->first))
+            {
+                ++itr;
+                continue;
+            }
+            DespawnSphere(anyone, itr->second);
+            itr = sSpheres.erase(itr);
         }
     }
 
@@ -338,6 +404,7 @@ namespace Dnd
             d->SetDuration(600000);              // (taken away when the area goes)
             sGround[key] = d->GetGUID();
         }
+        SyncSpheres(e, anyone);
         for (auto itr = sGround.begin(); itr != sGround.end();)
         {
             if (std::get<0>(itr->first) != e.id || live.count(itr->first))
@@ -366,6 +433,16 @@ namespace Dnd
             for (uint32 id = STATUS_ASLEEP; id <= STATUS_LAST; ++id)
                 u->RemoveAurasDueToSpell(id);
             u->RemoveAurasDueToSpell(STATUS_MARKER);
+        }
+        for (auto itr = sSpheres.begin(); itr != sSpheres.end();)
+        {
+            if (itr->first.first != e.id)
+            {
+                ++itr;
+                continue;
+            }
+            DespawnSphere(anyone, itr->second);
+            itr = sSpheres.erase(itr);
         }
         for (auto itr = sGround.begin(); itr != sGround.end();)
         {
@@ -1980,6 +2057,9 @@ namespace Dnd
         c.attackedLight = false;
         c.stepJump = false;
         c.dartsLeft = 0;
+        c.sphereTurn = false;
+        c.sphereMoved = 0.f;
+        c.guardiansHit = false;
         if (c.player)
             if (Player* jp = u->ToPlayer(); jp && InJig(jp))
                 JigRefill(jp);                   // the spell jig: every turn starts with everything back
@@ -2322,12 +2402,35 @@ namespace Dnd
             if (c.gone || !c.alive || !u || !u->IsAlive())
                 continue;
             if (wrapped)
+            {
                 ++e.round;
+                EndAreasByRound(e);
+            }
             e.cur = idx;
             StartTurn(e);
             return;
         }
         CheckEnd(e);
+    }
+
+    // a lasting area whose time is up ends as the round begins - with its caster's concentration, if it was held
+    static void EndAreasByRound(Encounter& e)
+    {
+        std::vector<Area> ending;
+        for (Area const& a : e.areas)
+            if (a.untilRound && e.round >= a.untilRound)
+                ending.push_back(a);
+        for (Area const& a : ending)
+        {
+            Combatant* oc = a.owner.IsEmpty() ? nullptr : e.Find(a.owner);
+            Unit* ou = oc ? e.GetUnit(*oc) : nullptr;
+            if (ou && oc->concentration == a.spellId)
+                EndConcentration(ou, " - its time is up");
+            else if (SpellInfo const* si = sSpellMgr->GetSpellInfo(a.spellId))
+                Broadcast(e, Acore::StringFormat("|cffb48cff{} ends: its time is up.|r", si->SpellName[0]));
+        }
+        e.areas.erase(std::remove_if(e.areas.begin(), e.areas.end(), [&e](Area const& a)
+            { return a.untilRound && e.round >= a.untilRound; }), e.areas.end());
     }
 
     void EndTurn(Unit* u)
@@ -2344,6 +2447,20 @@ namespace Dnd
             if (EncounterOf(u->GetGUID()) != e || e->phase == Encounter::PHASE_DONE || e->Current() != c)
                 return;                          // (they ended the fight)
             SetRooted(p, true);
+            if (!c->sphereTurn && !IsDowned(p) && SphereArea(*e, p->GetGUID()))
+            {
+                c->sphereTurn = true;
+                c->sphereMoved = 0.f;
+                Broadcast(*e, Acore::StringFormat("{} ends their turn. |cffff8000{}'s Flaming Sphere|r rolls next.", c->name, c->name));
+                Send(p, "V^YOUR SPHERE'S TURN");
+                Dnd::Log(p, Acore::StringFormat("|cffff8000Your Flaming Sphere's turn:|r cast Flaming Sphere at a spot to roll it there "
+                    "(free, up to {:.0f} m) - it rams the first foe in its way and stops. End Turn when it's done.", SPHERE_ROLL));
+                static int32 timeout = sConfigMgr->GetOption<int32>("Dnd.PlayerTurnSeconds", 0);
+                e->timer = timeout > 0 ? timeout * 1000 : 0;
+                PushEconomy(p);
+                return;
+            }
+            c->sphereTurn = false;
             Broadcast(*e, Acore::StringFormat("{} ends their turn.", c->name));
         }
         e->phase = Encounter::PHASE_NEXT;
@@ -2760,8 +2877,8 @@ namespace Dnd
             return true;
         for (Combatant& o : e->order)
         {
-            if (o.player || !o.alive || o.gone || o.reactionUsed || o.noReaction || o.prone)
-                continue;
+            if (o.player || !o.alive || o.gone || o.reactionUsed || o.noReaction || o.prone || CantReact(o))
+                continue;                        // (stunned, held, asleep...: no reactions)
             // Mobile: whoever you attacked in melee this turn doesn't get to swing as you leave
             if (std::find(c->meleeAttacked.begin(), c->meleeAttacked.end(), o.guid) != c->meleeAttacked.end() &&
                 HasFeat(p, "Mobile"))
@@ -3051,7 +3168,7 @@ namespace Dnd
         // players adjacent to the creature now and not after the move get an opportunity attack
         for (Combatant& o : e.order)
         {
-            if (!o.player || o.gone || !o.alive || o.reactionUsed || o.noReaction || o.downed)
+            if (!o.player || o.gone || !o.alive || o.reactionUsed || o.noReaction || o.downed || CantReact(o))
                 continue;                            // (someone down on the ground swings at nothing)
             Unit* pu = e.GetUnit(o);
             if (!pu || !pu->IsAlive())
@@ -3192,6 +3309,20 @@ namespace Dnd
             Broadcast(e, Acore::StringFormat("{} cannot reach {} this turn.", cr->GetName(), target->GetName()));
     }
 
+    // a creature that came in among a cleric's Spirit Guardians on its turn (and didn't start there) is struck as it arrives
+    static void GuardiansEntry(Encounter& e, Combatant& c, Unit* u)
+    {
+        if (c.player || c.guardiansHit || !u->IsAlive())
+            return;
+        for (Area const& a : e.areas)
+            if (a.spellId == SPELL_SPIRIT_GUARDIANS && a.expiresMs > Now())
+                if (Player* o = ObjectAccessor::FindPlayer(a.owner); o && u->GetExactDist2d(o) <= a.radius + AreaEdge(u))
+                {
+                    GuardiansStrike(o, u, true);
+                    return;
+                }
+    }
+
     void OnCreatureMoveDone(Creature* cr)
     {
         Encounter* e = EncounterOf(cr->GetGUID());
@@ -3290,6 +3421,13 @@ namespace Dnd
                     if (e.timer <= 0)
                     {
                         e.aiStrike = 0;
+                        if (u && u->IsAlive() && u->ToCreature())
+                            if (Combatant* cc = e.Find(u->GetGUID()))
+                            {
+                                GuardiansEntry(e, *cc, u);
+                                if (!u->IsAlive() || e.phase != Encounter::PHASE_AI_ACT)
+                                    break;               // (its death moved the fight on)
+                            }
                         if (u && u->IsAlive() && u->ToCreature())
                             CreatureAct(e, u->ToCreature());
                         if (e.phase == Encounter::PHASE_DONE || e.phase == Encounter::PHASE_AI_STRIKE)

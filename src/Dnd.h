@@ -176,6 +176,19 @@ namespace Dnd
         SPELL_LIGHTNING_BOLT    = 200132,
         SPELL_VIS_DART          = 201610,   // looks only: Magic Missile's 2nd and 3rd darts (Volley)
         SPELL_VIS_RAY           = 201611,   // and Scorching Ray's 2nd and 3rd bolts
+        SPELL_VIS_FIREBALL_CORE = 201612,   // looks only: the molten core tumbling inside a Fireball, on its arc
+        SPELL_VIS_SKY_BOLT      = 201613,   // looks only: Call Lightning's strike out of the sky, at the point
+        SPELL_VIS_BOLT_BEAM     = 201614,   // looks only: Lightning Bolt's beam, the whole line (to NPC_BOLT_END)
+        SPELL_VIS_BOLT_HIT      = 201615,   // looks only: the blast on each creature the beam catches
+        SPELL_VIS_TIDAL_CREST   = 201616,   // looks only: a crest of Tidal Wave's wall, either side of the main wave
+        SPELL_VIS_GUARDIAN_SMITE = 201617,  // looks only: a spirit guardian strikes a creature among them
+        SPELL_VIS_GORE_BURST    = 201618,   // looks only: a creature killed by a spell bursts apart (SpellKillGore)
+        SPELL_VIS_BONE_BURST    = 201619,   // looks only: the same for the undead - a shower of bones
+        SPELL_VIS_GORE_FIRE     = 201620,   // looks only: and the killing spell's own mark on it: fire,
+        SPELL_VIS_GORE_SHOCK    = 201621,   //   lightning and thunder,
+        SPELL_VIS_GORE_FROST    = 201622,   //   cold (it shatters),
+        SPELL_VIS_GORE_ACID     = 201623,   //   acid and poison (these six for a large creature; a small one's are
+                                            //   6 on, 201624-201629, a medium one's 12 on, 201630-201635)
 
         SPELL_SECOND_WIND       = 200201,   // fighter
         SPELL_ACTION_SURGE      = 200202,
@@ -560,6 +573,7 @@ namespace Dnd
         bool melee = false;                  // shown as a white swing instead of a spell hit
     };
     int ApplyDamage(DamageCtx const& d);     // returns damage actually taken (after resistances / temp HP)
+    void SpellKillGore(DamageCtx const& d);  // a creature a player's spell has just killed bursts apart (DndSpells.cpp)
     void ApplyHeal(Unit* healer, Unit* target, int amount, SpellInfo const* spell);
     bool IsDealing();                        // true while ApplyDamage runs (the WoW damage gate)
 
@@ -630,6 +644,9 @@ namespace Dnd
         bool stepJump = false;               // Step of the Wind: jumps doubled this turn
         int dartsLeft = 0;                   // Magic Missile: darts still to send this turn (each recast is one, free)
         ObjectGuid dartAt;                   // and where the last one went (End Turn sends the rest there)
+        bool sphereTurn = false;             // Flaming Sphere: its turn, after its caster's (a free recast rolls it)
+        float sphereMoved = 0.f;             // and how far it has rolled in it (9 m; a ram stops it)
+        bool guardiansHit = false;           // Spirit Guardians struck it this turn (starting among them or coming in): once a turn
         bool attackedLight = false;          // took the Attack action with a one-handed weapon (the off-hand may follow)
         ObjectGuid hexedBy;                  // Hex: the warlock whose attacks add 1d6 necrotic against it
         bool hexFree = false;                // (a warlock) the hexed creature died: Hex moves without a slot
@@ -700,6 +717,7 @@ namespace Dnd
         float radius;
         uint32 expiresMs;
         ObjectGuid owner;                    // whose spell it is (Moonbeam: whose save DC, and whose concentration)
+        int untilRound = 0;                  // it ends as this round begins (Lasting: a minute is 10 rounds); 0: expiresMs only
     };
 
     struct Encounter
@@ -952,6 +970,9 @@ namespace Dnd
     // a creature starting its turn in a lasting spell's area (Moonbeam, Cloud of Daggers, Stinking Cloud, Hunger of Hadar,
     // Sleet Storm); true if it loses the turn
     bool AreaTurnStart(Player* owner, Unit* u, uint32 spellId);
+    // a lasting area that ends after so many rounds (a minute: 10) - or sooner, with its caster's concentration
+    Area Lasting(Encounter const& e, uint32 spell, Position const& pos, float radius, ObjectGuid owner, int rounds = 10);
+    void GuardiansStrike(Player* owner, Unit* u, bool entering);   // Spirit Guardians: the save, 3d8 Radiant, half speed
     bool IsConcentrationSpell(uint32 id);
     void ApplyPreBuffs(Combatant& c);           // buffs cast before a fight, handed to its Combatant (DndSpells.cpp)
     void ForgetPreBuffs(ObjectGuid g);
@@ -1130,6 +1151,7 @@ namespace Dnd
     WeatherKind WeatherAt(Unit* u);                      // what's falling on u (clear indoors)
     char const* WeatherName(WeatherKind k);
     void SetWeather(uint32 mapId, uint32 zone, WeatherKind kind, bool forced);
+    bool BoltRain(Unit* u);                              // Call Lightning tears the clouds open: a drizzle where u stands
     void UpdateWeather(uint32 diff);
     void UpdateWeatherAura(Player* p, uint32 diff);
     void ForgetWeather(ObjectGuid guid);
@@ -1177,6 +1199,17 @@ namespace Dnd
         ELIXIR_AURA_LAST = 201679,
     };
     void SyncVisuals(Encounter& e);
+    bool CantReact(Combatant const& c);      // incapacitated: no reactions (Opportunity Attacks, Uncanny Dodge...)
+    Creature* SphereOf(Encounter& e, ObjectGuid owner);    // a Flaming Sphere's ball of fire, if it's out
+    Area* SphereArea(Encounter& e, ObjectGuid owner);
+    float const SPHERE_ROLL = 9.f;           // Flaming Sphere: 30 ft a turn
+    uint32 const NPC_FLAMING_SPHERE = 9103001;
+    uint32 const NPC_BOLT_END = 9103002;     // an invisible mark at the far end of a Lightning Bolt, for its beam (3 s)
+    uint32 const NPC_GORE_MEAT1 = 9103003;   // the pieces a creature killed by a spell bursts into (tools/summons.py): flesh,
+    uint32 const NPC_GORE_MEAT2 = 9103004;
+    uint32 const NPC_GORE_BONES = 9103005;   //   and bones
+    uint32 const DISPLAY_BONE_PILE = 25537;  // what's left of its body: a heap of bones (still lootable; whole again on respawn)
+    uint32 const SPELL_FLAME_SPHERE_LOOK = 55928;   // (stock: Ahn'kahet's flame sphere, a molten ball on an invisible stalker)
     std::vector<ObjectGuid> BossUnitsOf(ObjectGuid player);   // the creatures engaged as this player's "boss" units
     // the story (DndStory.cpp, tools/story.py): one shared world - flags, standing, the lean - read and changed by
     // conversations and encounters' endings, shown in the Journal
