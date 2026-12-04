@@ -39,6 +39,7 @@ namespace Dnd
     struct Reward
     {
         uint32 item = 0, count = 1, money = 0, title = 0;
+        std::string cond;                    // a story condition it waits on (how it went: "story:thrall_redeemed"); "" always
     };
     static std::map<uint32, std::vector<Reward>> sRewards;
 
@@ -96,11 +97,12 @@ namespace Dnd
                 a.partyMin = f[12].Get<uint8>();
                 sLairs[f[0].Get<uint32>()].push_back(a);
             } while (r->NextRow());
-        if (QueryResult r = WorldDatabase.Query("SELECT encounter_id, item, count, money, title FROM dnd_encounter_reward"))
+        if (QueryResult r = WorldDatabase.Query("SELECT encounter_id, item, count, money, title, cond FROM dnd_encounter_reward"))
             do
             {
                 Field* f = r->Fetch();
-                sRewards[f[0].Get<uint32>()].push_back({ f[1].Get<uint32>(), f[2].Get<uint32>(), f[3].Get<uint32>(), f[4].Get<uint32>() });
+                sRewards[f[0].Get<uint32>()].push_back({ f[1].Get<uint32>(), f[2].Get<uint32>(), f[3].Get<uint32>(), f[4].Get<uint32>(),
+                    f[5].Get<std::string>() });
             } while (r->NextRow());
         if (QueryResult r = WorldDatabase.Query("SELECT entry, label, say, map, x, y, z, o, zone, level FROM dnd_portal ORDER BY entry, idx"))
             do
@@ -164,12 +166,12 @@ namespace Dnd
     // ------------------------------------------------------------------ rewards
     bool HasRewards(uint32 encounterId) { return sRewards.count(encounterId) != 0; }
 
-    void SetTestReward(uint32 encounterId, uint32 item, uint32 count, uint32 money, uint32 title)
+    void SetTestReward(uint32 encounterId, uint32 item, uint32 count, uint32 money, uint32 title, std::string const& cond)
     {
         if (!item && !money && !title)
             sRewards.erase(encounterId);
         else
-            sRewards[encounterId] = { { item, count, money, title } };
+            sRewards[encounterId] = { { item, count, money, title, cond } };
     }
 
     void GiveRewards(Player* p, EncounterDef const& def)
@@ -179,6 +181,8 @@ namespace Dnd
             return;
         for (Reward const& r : itr->second)
         {
+            if (!r.cond.empty() && !StoryConds(r.cond))
+                continue;                    // paid for one way of settling it, and it went another
             if (r.money)
             {
                 p->ModifyMoney(int32(r.money));

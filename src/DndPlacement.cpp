@@ -119,7 +119,7 @@ namespace Dnd
 
     struct Fix { uint32 guid; float x, y, z; };
 
-    void CheckSpawns(ChatHandler* handler, bool fix)
+    void CheckSpawns(ChatHandler* handler, bool fix, float reach)
     {
         std::vector<Fix> fixes;
         uint32 good = 0, bad = 0, moved = 0;
@@ -161,7 +161,7 @@ namespace Dnd
                 }
                 // search outward for the nearest good spot that keeps the group together
                 bool found = false;
-                for (float r = 0.75f; r <= 12.f && !found; r += 0.75f)
+                for (float r = 0.75f; r <= reach && !found; r += 0.75f)
                 {
                     int steps = std::max(8, int(r * 6.f));
                     for (int i = 0; i < steps && !found; ++i)
@@ -200,7 +200,7 @@ namespace Dnd
                 }
                 if (!found)
                 {
-                    handler->PSendSysMessage("   -> no good spot within 12 m - move this one by hand");
+                    handler->PSendSysMessage("   -> no good spot within {:.0f} m - move this one by hand (or `.dnd spawncheck fix 40`)", reach);
                     placed.push_back(at);
                 }
             }

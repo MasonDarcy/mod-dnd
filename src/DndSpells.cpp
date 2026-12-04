@@ -1106,13 +1106,17 @@ namespace Dnd
                 }
         }
         bool saved = SavingThrow(caster, target, a, dc, true, what);
-        if (saved && !halfOnSave)
+        bool evade = a == DEX && halfOnSave && HasEvasion(target);       // a rogue's or monk's Evasion (7)
+        if (saved && evade)
+            Narrate(caster, target, Acore::StringFormat("   {} twists clear: |cffffd100Evasion|r - no damage.", Who(target)));
+        if (saved && (!halfOnSave || evade))
             return true;
         std::string detail;
         std::vector<int> rolls;
         int dmg = dice.Roll(false, detail, &rolls);
-        if (saved)
+        if (saved || evade)
             dmg /= 2;
+        saved = saved || evade;                  // (told as halved)
         // "RD^caster^target^what^sides^bonus^r1,r2,...^total^type^halved^targetIsPlayer"
         SendRoll(caster, target, Acore::StringFormat("RD^{}^{}^{}^{}^{}^{}^{}^{}^{}^{}", Clean(caster->GetName()),
             Clean(target->GetName()), Clean(what), dice.sides, dice.bonus, JoinRolls(rolls), dmg, DmgTypeNames[type],
@@ -2400,6 +2404,20 @@ namespace Dnd
     static void ApplyItemRiders(Player* p, Unit* target, uint8 slot)
     {
         bool crit = sLastCrit;
+        // Divine Strike (a cleric from 8): once a turn, a weapon hit deals 1d8 more - Radiant, or Thunder for Tempest
+        if (IsClass(p, CLASS_CLERIC) && Level(p) >= 8 && target->IsAlive())
+            if (Combatant* me = CombatantOf(p->GetGUID()); me && !me->divineUsed)
+            {
+                me->divineUsed = true;
+                std::string detail;
+                DamageCtx d;
+                d.attacker = p;
+                d.victim = target;
+                d.amount = Dice{ 1, 8, 0 }.Roll(crit, detail);
+                d.type = IsSubclass(p, "Tempest") ? DMG_THUNDER : DMG_RADIANT;
+                Narrate(p, target, Acore::StringFormat("   |cffffd100Divine Strike|r: +{} = {} {}", detail, d.amount, DmgTypeNames[d.type]));
+                ApplyDamage(d);
+            }
         std::vector<ItemRider> dmg = ItemRiders(p, slot, "on_hit");
         for (ItemRider const& r : ItemRiders(p, slot, "bane"))
             if (Creature* tc = target->ToCreature(); tc && int(tc->GetCreatureType()) == r.creatureType)

@@ -1,5 +1,7 @@
 /*
- * mod-dnd levelling 1-6 (MAX_DND_LEVEL): what each level brings, the choices and the level-up popup.
+ * mod-dnd levelling 1-8 (BUILT_DND_LEVEL; a realm stops at Dnd.MaxLevel - the main campaign at 6): what each level
+ * brings, the choices and the level-up popup. Level 7 brings 4th-level slots (and the 4th-level spells on each list,
+ * DndSpells.cpp) and a feature for the martial classes; level 8 an Ability Score Improvement for everyone.
  *
  * Wizard
  *   2  Arcane Tradition  Abjuration: Arcane Ward (Mage Armor raises a ward of 2 x level + INT that soaks damage first;
@@ -171,8 +173,16 @@ namespace Dnd
         { RACE_DRAENEI, "Vindicator" }, { RACE_DRAENEI, "Anchorite" },
     };
 
+    // Razorman Christmas: every hero is a quillboar, whatever WoW race is under the look (DndRazorman.cpp), and picks a tribe
+    //   Razormane (Bristled Hide: +1 HP a level; Intimidation)
+    //   Bristleback (Thornweaver's Blood: poison resistance, advantage on saves against poison; Survival)
+    //   Razorfen (Agamaggan's Chosen: advantage on saves against being frightened; Nature)
+    static char const* const sTribes[] = { "Razormane", "Bristleback", "Razorfen" };
+
     std::vector<char const*> SubracesOf(uint8 race)
     {
+        if (IsRazorman())
+            return std::vector<char const*>(std::begin(sTribes), std::end(sTribes));
         std::vector<char const*> out;
         for (SubraceDef const& d : sSubraces)
             if (d.race == race)
@@ -216,6 +226,10 @@ namespace Dnd
             return true;                                 // Brawn
         if (IsSubrace(p, "Highborne") && SaveIs(what, { "Concentration" }))
             return true;                                 // Focused Mind
+        if (IsSubrace(p, "Bristleback") && poison)
+            return true;                                 // Thornweaver's Blood
+        if (IsSubrace(p, "Razorfen") && fear)
+            return true;                                 // Agamaggan's Chosen
         return false;
     }
 
@@ -224,7 +238,7 @@ namespace Dnd
         if (p->getRace() == RACE_DRAENEI && (type == DMG_RADIANT || type == DMG_NECROTIC))
             return true;                                 // Celestial Resistance
         return (IsSubrace(p, "Lordaeron") && type == DMG_NECROTIC) || (IsSubrace(p, "Dark Iron Dwarf") && type == DMG_FIRE) ||
-            (IsSubrace(p, "Rock Gnome") && type == DMG_LIGHTNING);
+            (IsSubrace(p, "Rock Gnome") && type == DMG_LIGHTNING) || (IsSubrace(p, "Bristleback") && type == DMG_POISON);
     }
 
     bool RacialSkill(Player* p, char const* skill)
@@ -235,7 +249,9 @@ namespace Dnd
         return (IsSubrace(p, "Stormwind") && is("Persuasion")) || (IsSubrace(p, "Kul Tiran") && is("Athletics")) ||
             (IsSubrace(p, "Sentinel") && is("Stealth")) || (IsSubrace(p, "Highborne") && is("Arcana")) ||
             (IsSubrace(p, "Rock Gnome") && is("Investigation")) || (IsSubrace(p, "Forest Gnome") && (is("Stealth") || is("Nature"))) ||
-            (IsSubrace(p, "Vindicator") && is("Athletics")) || (IsSubrace(p, "Anchorite") && is("Medicine"));
+            (IsSubrace(p, "Vindicator") && is("Athletics")) || (IsSubrace(p, "Anchorite") && is("Medicine")) ||
+            (IsSubrace(p, "Razormane") && is("Intimidation")) || (IsSubrace(p, "Bristleback") && is("Survival")) ||
+            (IsSubrace(p, "Razorfen") && is("Nature"));
     }
 
     bool RacialWeapon(Player* p, uint32 sub)
@@ -325,7 +341,7 @@ namespace Dnd
     {
         if (!IsClass(p, CLASS_DND_WARLOCK))
             return 0;
-        return Level(p) >= 5 ? 3 : (Level(p) >= 2 ? 2 : 0);
+        return Level(p) >= 7 ? 4 : (Level(p) >= 5 ? 3 : (Level(p) >= 2 ? 2 : 0));
     }
     static int PactDue(Player* p) { return IsClass(p, CLASS_DND_WARLOCK) && Level(p) >= 3 ? 1 : 0; }
     // Thirsting Blade wants the Blade and level 5
@@ -355,11 +371,11 @@ namespace Dnd
         }
     }
 
-    // Ability Score Improvements due by now: 4 (both classes), 6 (fighters)
+    // Ability Score Improvements due by now: 4 and 8 (every class), 6 (fighters)
     static int AsiDue(Player* p)
     {
         int lvl = Level(p);
-        return (lvl >= 4 ? 1 : 0) + (IsFighter(p) && lvl >= 6 ? 1 : 0);
+        return (lvl >= 4 ? 1 : 0) + (IsFighter(p) && lvl >= 6 ? 1 : 0) + (lvl >= 8 ? 1 : 0);
     }
 
     static int AsiTaken(Player* p)
@@ -395,6 +411,8 @@ namespace Dnd
                         "Proficiency bonus +3";
                     case 6: return IsSubclass(p, "Berserker") ? "Mindless Rage - you can't be frightened while raging|A fourth rage"
                         : "Aspect of the Bear - advantage on Strength checks|A fourth rage";
+                    case 7: return "Feral Instinct - advantage on initiative";
+                    case 8: return asi;
                     default: return "";
                 }
             case CLASS_DND_ROGUE:
@@ -408,6 +426,8 @@ namespace Dnd
                     case 4: return asi;
                     case 5: return "Uncanny Dodge - your reaction halves an attack's damage|Sneak Attack 3d6|Proficiency bonus +3";
                     case 6: return "Expertise - Perception and Investigation";
+                    case 7: return "Evasion - a Dexterity save for half damage: none on a success, half on a failure|Sneak Attack 4d6";
+                    case 8: return asi;
                     default: return "";
                 }
             case CLASS_MONK:
@@ -420,6 +440,8 @@ namespace Dnd
                         "Proficiency bonus +3";
                     case 6: return IsSubclass(p, "Shadow") ? "Shadow Step - step from shadow to shadow, and strike with advantage"
                         : "Wholeness of Body - heal 3 x your level, once a long rest";
+                    case 7: return "Evasion - a Dexterity save for half damage: none on a success, half on a failure";
+                    case 8: return asi;
                     default: return "";
                 }
             case CLASS_DND_WARLOCK:
@@ -437,6 +459,8 @@ namespace Dnd
                             return "Misty Escape - once a short rest, when you're hurt, you vanish into hiding";
                         return "Entropic Ward - once a short rest, a foe's attack on you is at disadvantage; if it misses, your "
                             "next attack on it has advantage";
+                    case 7: return "Pact slots are now 4th level: Banishment, Blight, Dimension Door, Black Tentacles|A fourth invocation";
+                    case 8: return asi;
                     default: return "";
                 }
             case CLASS_SORCERER:
@@ -448,6 +472,8 @@ namespace Dnd
                     case 5: return "3rd-level spell slots and spells|Proficiency bonus +3|Cantrips now roll two dice";
                     case 6: return IsSubclass(p, "Wild Magic") ? "Bend Luck - 2 sorcery points: a foe's save against your spell, -1d4"
                         : "Elemental Affinity - + your Charisma to your dragon's element";
+                    case 7: return "4th-level spell slots and spells";
+                    case 8: return asi;
                     default: return "";
                 }
             case CLASS_BARD:
@@ -462,6 +488,8 @@ namespace Dnd
                     case 6: return std::string(IsSubclass(p, "Valor") ? "Extra Attack - the Attack action swings twice"
                         : "Magical Secrets - Fireball and Misty Step") +
                         "|Countercharm - friends within 9 m have advantage on saves against fear and charms";
+                    case 7: return "4th-level spell slots - Greater Invisibility, Phantasmal Killer, Dimension Door";
+                    case 8: return asi;
                     default: return "";
                 }
             case CLASS_CLERIC:
@@ -476,6 +504,9 @@ namespace Dnd
                         "Mass Healing Word|Proficiency bonus +3|Cantrips now roll two dice";
                     case 6: return IsSubclass(p, "Tempest") ? "Thunderbolt Strike - your lightning throws a creature 3 m|A second Channel Divinity"
                         : "Blessed Healer - healing someone else heals you 2 + the spell's level|A second Channel Divinity";
+                    case 7: return "4th-level spell slots - Banishment, Death Ward";
+                    case 8: return std::string(IsSubclass(p, "Tempest") ? "Divine Strike - once a turn, a weapon hit deals 1d8 Thunder more"
+                        : "Divine Strike - once a turn, a weapon hit deals 1d8 Radiant more") + "|" + asi;
                     default: return "";
                 }
             case CLASS_DND_DRUID:
@@ -488,6 +519,8 @@ namespace Dnd
                     case 5: return "3rd-level spell slots - Call Lightning|Proficiency bonus +3|Cantrips now roll two dice";
                     case 6: return IsSubclass(p, "Moon") ? "Primal Strike - Wild Shape as a sabre-tooth"
                         : "Land's Stride - difficult terrain doesn't slow you";
+                    case 7: return "4th-level spell slots - Ice Storm, Stoneskin, Blight";
+                    case 8: return asi;
                     default: return "";
                 }
             default:
@@ -501,6 +534,10 @@ namespace Dnd
                 case 4: return "Ability Score Improvement - +2 to an ability, or a feat";
                 case 5: return "Extra Attack - the Attack action swings twice|Proficiency bonus +3";
                 case 6: return "Ability Score Improvement - +2 to an ability, or a feat";
+                case 7: return IsSubclass(p, "Battle Master") ? "Know Your Enemy - a fifth superiority die"
+                    : "Remarkable Athlete - half your proficiency bonus (rounded up) on initiative and on Strength, Dexterity "
+                      "and Constitution checks you aren't proficient in";
+                case 8: return "Ability Score Improvement - +2 to an ability, or a feat";
                 default: return "";
             }
         switch (level)
@@ -516,6 +553,8 @@ namespace Dnd
                 if (IsSubclass(p, "Evocation"))
                     return "Potent Cantrip - your damage cantrips deal half damage even when they miss";
                 return "Your Arcane Tradition grows stronger";
+            case 7: return "4th-level spell slots and spells - Ice Storm, Black Tentacles, Fire Shield and more";
+            case 8: return "Ability Score Improvement - +2 to an ability, or a feat";
             default: return "";
         }
     }
@@ -566,7 +605,7 @@ namespace Dnd
 
     void OnLevelUp(Player* p, uint8 oldLevel)
     {
-        int now = Level(p), before = std::clamp<int>(oldLevel, 1, MAX_DND_LEVEL);
+        int now = Level(p), before = std::clamp<int>(oldLevel, 1, MaxLevel());
         uint32 oldMax = p->GetMaxHealth();
         std::vector<uint32> known = KnownKit(p);
         EnsureKit(p);                        // learns what the new level unlocks and puts it on a bar

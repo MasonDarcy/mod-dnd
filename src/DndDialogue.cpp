@@ -242,6 +242,9 @@ namespace Dnd
         int prof = Proficient(p, s) || expert ? Prof(Level(p)) : 0;
         if (!prof && IsClass(p, CLASS_BARD) && Level(p) >= 2)
             prof = Prof(Level(p)) / 2;                    // Jack of All Trades
+        if (!prof && IsFighter(p) && Level(p) >= 7 && IsSubclass(p, "Champion") &&
+            (s.ability == STR || s.ability == DEX || s.ability == CON))
+            prof = (Prof(Level(p)) + 1) / 2;              // Remarkable Athlete
         if (expert)
             prof *= 2;
         return Mod(AbilityScore(p, s.ability)) + prof + ItemSkillBonus(p, s.name);   // (gear: a headband's score, a skill bonus)
@@ -1671,6 +1674,9 @@ namespace Dnd
     // (tools/endgame.py CONTACTS)
     static bool IsTownZone(uint32 zone)
     {
+        bool configured = false;                     // a realm that lists its own towns (Dnd.TownZones: Razorman's)
+        if (bool town = ConfiguredTownZone(zone, configured); configured)
+            return town;
         return zone == 1 || zone == 38 || zone == 11 || zone == 3 || zone == 45 || zone == 51 || zone == 1537 || zone == 1519 ||
             zone == 12 || zone == 1497 || zone == 1638 || zone == 1637;
     }

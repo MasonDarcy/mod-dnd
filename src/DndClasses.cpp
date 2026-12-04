@@ -601,13 +601,13 @@ namespace Dnd
         sUpcast.erase(g); sCastAt.erase(g); }
 
     // ---------------------------------------------------------------- the warlock
-    // Pact Magic: 1 slot at level 1, 2 from level 2; their level is 1, 2 at 3, 3 at 5 - every spell goes off at it
+    // Pact Magic: 1 slot at level 1, 2 from level 2; their level is 1, 2 at 3, 3 at 5, 4 at 7 - every spell goes off at it
     int PactLevel(Player* p)
     {
         if (!IsClass(p, CLASS_DND_WARLOCK))
             return 0;
         int lvl = Level(p);
-        return lvl >= 5 ? 3 : (lvl >= 3 ? 2 : 1);
+        return lvl >= 7 ? 4 : (lvl >= 5 ? 3 : (lvl >= 3 ? 2 : 1));
     }
     int PactSlots(Player* p) { return IsClass(p, CLASS_DND_WARLOCK) ? (Level(p) >= 2 ? 2 : 1) : 0; }
 

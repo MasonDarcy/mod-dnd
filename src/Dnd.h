@@ -272,7 +272,12 @@ namespace Dnd
     // from the WoW class picked at creation: Mage, Warrior, Shaman, Rogue, Druid, Warlock (DndClasses.cpp)
     enum DndClass : uint8 { CLASS_NONE = 0, CLASS_WIZARD = 1, CLASS_FIGHTER = 2, CLASS_BARBARIAN = 3, CLASS_DND_ROGUE = 4,
         CLASS_MONK = 5, CLASS_SORCERER = 6, CLASS_DND_WARLOCK = 7, CLASS_BARD = 8, CLASS_DND_DRUID = 9, CLASS_CLERIC = 10 };
-    static int const MAX_DND_LEVEL = 6;       // the levels built so far (spells, features, slots)
+    static int const BUILT_DND_LEVEL = 8;     // the levels built so far (spells, features, slots)
+    // this realm's campaign and last level (worldserver.conf Dnd.Campaign / Dnd.MaxLevel; DndRazorman.cpp): the main
+    // campaign stops at 6, Razorman Christmas runs on to 8
+    int MaxLevel();
+    std::string const& Campaign();
+    bool IsRazorman();
 
     struct Sheet
     {
@@ -412,7 +417,7 @@ namespace Dnd
     EncounterDef const* GetEncounterDef(uint32 id);
     std::vector<EncounterDef const*> AllEncounters();   // by id
     void LoadWorldData();
-    void CheckSpawns(ChatHandler* handler, bool fix);   // DndPlacement.cpp
+    void CheckSpawns(ChatHandler* handler, bool fix, float reach = 12.f);   // DndPlacement.cpp (reach: how far fix looks)
     void ReviewMessage(Player* p, std::string const& msg);   // the placement review (DndPlacement.cpp)
     bool IsReviewing(Player* p);
     void ForgetReview(Player* p);
@@ -613,6 +618,7 @@ namespace Dnd
         bool hasActed = false;               // its first turn has begun (Assassinate: advantage before that)
         bool attackedUnarmed = false;        // took the Attack action with a monk weapon (Martial Arts' bonus strike)
         bool sneakUsed = false;              // Sneak Attack: once a turn
+        bool divineUsed = false;             // Divine Strike (a cleric from 8): once a turn
         uint8 bonusExtra = 0;                // Fast Hands (Thief): a second Bonus Action
         bool stepJump = false;               // Step of the Wind: jumps doubled this turn
         bool attackedLight = false;          // took the Attack action with a one-handed weapon (the off-hand may follow)
@@ -719,6 +725,7 @@ namespace Dnd
         uint8 aiStrikeStage = 0;             // 0 = rolled, ready stance; 1 = swinging / missile away
         int weatherRound = 0;                // the last round the weather had its say (blizzard cold, lightning)
         int lairLast = -1;                   // the lair action taken last round (never the same twice running)
+        uint32 lairPhases = 0;               // the boss's phases that have happened (bit n: the lair's action n)
         int aiCast = -1;                     // the creature's spell this turn (its stat block's index), or -1
         Position aiCastAt;                   // ...aimed at this spot (an area)
         std::vector<ObjectGuid> lairCalled;  // who a lair action has called in
@@ -1013,6 +1020,10 @@ namespace Dnd
     int KiMax(Player* p);
     int SorceryMax(Player* p);
     int SneakDice(Player* p);
+    bool HasEvasion(Unit* u);                // a rogue or monk from 7: a DEX save for half takes none, a failed one half
+    // Razorman Christmas (DndRazorman.cpp): every hero is a quillboar of one of three tribes (the subrace), and looks it
+    void KeepQuillboarLook(Player* p);       // on login, a tribe chosen, and now and then (cheap when nothing changed)
+    bool ConfiguredTownZone(uint32 zone, bool& configured);   // Dnd.TownZones, when the realm lists its own
     int MartialDie(Player* p);
     int KiDC(Player* p);
     bool HasExpertise(Player* p, std::string const& skill);
@@ -1178,7 +1189,9 @@ namespace Dnd
     struct LairAction
     {
         std::string kind;                    // "burst": damage around someone (save for half); "grip": save or restrained
-                                             // to the next round; "call": one more of the boss's people
+                                             // to the next round; "call": one more of the boss's people; "phase": the
+                                             // boss changes, once, the first round it starts at or under `most`% of its
+                                             // hit points - `text` told, `dice` healed, `entry` its new look (0: keep)
         std::string name, text;
         Dice dice;
         DmgType type = DMG_NECROTIC;
@@ -1187,7 +1200,9 @@ namespace Dnd
         float radius = 3.f;
         uint32 entry = 0;                    // call: who comes
         uint8 most = 2;                      // call: at most this many at once
-        std::string stop;                    // "cleared:<encounter id>" / "found:<treat flag>": off if anyone in the fight has it
+        std::string stop;                    // "cleared:<encounter id>" / "found:<treat flag>": off if anyone in the fight has it;
+                                             // "before:<n>" / "after:<n>": off until / once the lair's n-th action (a
+                                             // phase, counted from 1) has happened
         uint8 partyMin = 1;                  // only when fights are tuned for this many players or more (tools/balance.py)
     };
     void LoadEndgame();
@@ -1198,7 +1213,8 @@ namespace Dnd
     // endgame encounters pay items, coin and titles instead of XP (first clear, like XP)
     bool HasRewards(uint32 encounterId);
     void GiveRewards(Player* p, EncounterDef const& def);
-    void SetTestReward(uint32 encounterId, uint32 item, uint32 count, uint32 money, uint32 title);   // all 0: none
+    void SetTestReward(uint32 encounterId, uint32 item, uint32 count, uint32 money, uint32 title,
+        std::string const& cond = "");                    // all 0: none; cond: a story condition it waits on
     // attunement (5e): only this many magic items with effects work at once
     constexpr int ATTUNEMENT_SLOTS = 3;
     bool NeedsAttunement(uint32 itemEntry);  // DndRules.cpp: it has effects (dnd_item_effect)

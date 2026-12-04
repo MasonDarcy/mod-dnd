@@ -299,7 +299,7 @@ namespace Dnd
 
     void ForgetSheet(ObjectGuid guid) { sSheets.erase(guid); }
 
-    int Level(Player* p) { return std::clamp<int>(p->GetLevel(), 1, MAX_DND_LEVEL); }
+    int Level(Player* p) { return std::clamp<int>(p->GetLevel(), 1, MaxLevel()); }
     int Prof(int level) { return 2 + (level - 1) / 4; }
 
     int MaxHp(Player* p)
@@ -311,8 +311,8 @@ namespace Dnd
         int hp = hitDie + con + (lvl - 1) * (hitDie / 2 + 1 + con);
         if (HasFeat(p, "Tough"))
             hp += 2 * lvl;                                // Tough: +2 HP per level
-        if (IsSubrace(p, "Hill Dwarf"))
-            hp += lvl;                                    // Dwarven Toughness (hill dwarves): +1 HP per level
+        if (IsSubrace(p, "Hill Dwarf") || IsSubrace(p, "Razormane"))
+            hp += lvl;                                    // Dwarven Toughness / Bristled Hide: +1 HP per level
         hp += ClassHpBonus(p);                            // Draconic Resilience
         return std::max(1, hp);
     }
@@ -328,7 +328,7 @@ namespace Dnd
     {
         if (spellLevel < 1 || spellLevel > 6)
             return 0;
-        return sFullCaster[std::clamp(level, 1, MAX_DND_LEVEL) - 1][spellLevel - 1];
+        return sFullCaster[std::clamp(level, 1, MaxLevel()) - 1][spellLevel - 1];
     }
 
     int SlotsMax(Player* p, int spellLevel)
@@ -443,10 +443,10 @@ namespace Dnd
     bool IsFighter(Player* p) { return p && GetSheet(p).cls == CLASS_FIGHTER; }
     char const* ClassName(Player* p) { return ClassInfo(p)->name; }
     int ManeuverDC(Player* p) { return 8 + Prof(Level(p)) + MartialMod(p); }
-    // Battle Master: 4 dice from level 3; Martial Adept: one more (or one, for anyone else)
+    // Battle Master: 4 dice from level 3, 5 from 7; Martial Adept: one more (or one, for anyone else)
     int SuperiorityMax(Player* p)
     {
-        int n = IsFighter(p) && Level(p) >= 3 && IsSubclass(p, "Battle Master") ? 4 : 0;
+        int n = IsFighter(p) && Level(p) >= 3 && IsSubclass(p, "Battle Master") ? (Level(p) >= 7 ? 5 : 4) : 0;
         return n + (HasFeat(p, "Martial Adept") ? 1 : 0);
     }
 

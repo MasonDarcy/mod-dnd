@@ -166,6 +166,7 @@ public:
         PushChronicle(p);
         p->UpdateObjectVisibility();         // treats already claimed: their tells go (DndTreats.cpp)
         EnsureKit(p);
+        KeepQuillboarLook(p);                // Razorman Christmas: a quillboar, whatever the race (DndRazorman.cpp)
         PushPendingChoices(p);               // a subclass / ASI still to choose comes back after a relog
         p->UpdateMaxHealth();
         PushSheet(p);
@@ -234,6 +235,7 @@ public:
     void OnPlayerUpdate(Player* p, uint32 diff) override
     {
         UpdateGate(p, diff);
+        KeepQuillboarLook(p);
         UpdateWeatherAura(p, diff);
         UpdatePlaces(p, diff);
         UpdateFood(p, diff);
@@ -714,7 +716,7 @@ public:
         Player* p = handler->GetPlayer();
         if (!p || InCombat(p))
             return false;
-        level = std::clamp<uint8>(level, 1, MAX_DND_LEVEL);
+        level = std::clamp<uint8>(level, 1, uint8(MaxLevel()));
         p->GiveLevel(level);
         p->SetUInt32Value(PLAYER_XP, 0);
         p->SetUInt32Value(PLAYER_NEXT_LEVEL_XP, sObjectMgr->GetXPForLevel(level));
@@ -735,9 +737,9 @@ public:
         return true;
     }
 
-    static bool HandleSpawnCheck(ChatHandler* handler, Optional<std::string> arg)
+    static bool HandleSpawnCheck(ChatHandler* handler, Optional<std::string> arg, Optional<uint32> reach)
     {
-        CheckSpawns(handler, arg && *arg == "fix");
+        CheckSpawns(handler, arg && *arg == "fix", float(std::clamp<uint32>(reach.value_or(12), 1, 60)));
         return true;
     }
 

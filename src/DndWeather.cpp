@@ -71,6 +71,15 @@ namespace Dnd
             { 1, 1638, { { WEATHER_CLEAR, 46 }, { WEATHER_GALE, 30 }, { WEATHER_DRIZZLE, 12 }, { WEATHER_THUNDERSTORM, 12 } } },                      // Thunder Bluff: high, windy mesas, plains storms
             { 1, 1637, { { WEATHER_CLEAR, 62 }, { WEATHER_GALE, 28 }, { WEATHER_THUNDERSTORM, 10 } } },                                               // Orgrimmar: Durotar sun, dust-winds, dry lightning
         };
+        // Razorman Christmas (Dnd.Campaign razorman): a Winter Veil like no other - snow on the Barrens, and worse where the
+        // Warchief is keeping it
+        std::vector<Climate> const sRazormanClimates =
+        {
+            { 1, 17,   { { WEATHER_CLEAR, 30 }, { WEATHER_FLURRIES, 32 }, { WEATHER_SNOWFALL, 22 }, { WEATHER_BLIZZARD, 6 }, { WEATHER_GALE, 10 } } },  // the Barrens
+            { 1, 14,   { { WEATHER_CLEAR, 34 }, { WEATHER_FLURRIES, 30 }, { WEATHER_SNOWFALL, 22 }, { WEATHER_GALE, 14 } } },                          // Durotar
+            { 1, 1637, { { WEATHER_CLEAR, 22 }, { WEATHER_FLURRIES, 30 }, { WEATHER_SNOWFALL, 30 }, { WEATHER_BLIZZARD, 18 } } },                      // Orgrimmar
+        };
+        std::vector<Climate> const& Climates() { return IsRazorman() ? sRazormanClimates : sClimates; }
 
         struct ZoneWeather { WeatherKind kind = WEATHER_CLEAR; uint32 untilMs = 0; bool forced = false; };
         std::map<std::pair<uint32, uint32>, ZoneWeather> sNow;
@@ -153,7 +162,7 @@ namespace Dnd
     void UpdateWeather(uint32 /*diff*/)
     {
         uint32 now = Now();
-        for (Climate const& c : sClimates)
+        for (Climate const& c : Climates())
         {
             ZoneWeather& z = sNow[{ c.map, c.zone }];
             if (!z.untilMs)

@@ -116,6 +116,39 @@ namespace
     std::ofstream sOut;
     int sPassed = 0, sFailed = 0;
     std::vector<std::string> sFailedNames;
+    // tests that stand on the main campaign's own content - its towns and villagers, its story, its capitals' portals and
+    // rewards, Coldridge's tuning, the Alliance subraces. The Razorman realm has none of it (its own content has its own
+    // tests: razorman.*, world.*, campaign.*), and the engine paths they cover are the same on every realm
+    bool MainContentOnly(std::string const& name)
+    {
+        static std::set<std::string> const names =
+        {
+            "endgame.the_rewards_items_coin_and_a_title", "endgame.the_kalimdor_capitals_send_you_home",
+            "endgame.a_portal_keeper_sends_a_party_and_back", "party.each_encounter_is_tuned_for_each_size",
+            "race.the_subrace_is_asked_first", "story.the_world_follows_the_story",
+            "town.villagers_give_more_than_coin_and_potions", "town.an_innkeeper_makes_their_inn_your_home",
+            "multi.listen_in_on_a_villager_chat", "town.a_lost_talk_stays_lost_when_closed",
+            "town.a_gryphon_master_flies_you", "town.the_badlands_camps_have_their_own_talk",
+            "town.the_undercity_contacts_talk", "town.the_thunder_bluff_contacts_talk",
+            "loot.drops_come_from_the_stat_block", "review.the_host_walks_the_groups_without_starting_anything",
+            // the conversation tests, set up beside the main campaign's own scenes (their tells, purses and checks):
+            // Razorman's conversations are walked every way by world.talk.*
+            "dialogue.a_clash_that_fails_goes_to_the_worst", "dialogue.a_failed_check_cant_be_tried_again",
+            "dialogue.a_scenes_tell_is_read_by_your_passive_look", "dialogue.reading_a_scene_right_earns_inspiration",
+            "dialogue.talked_down_they_hand_over_their_purse", "edge.sneak_ends_when_you_talk",
+            "inspect.a_talkers_demeanour_is_their_tell", "multi.a_friendly_talker_can_be_attacked_between_fights",
+            "multi.a_named_loner_brings_no_underlings", "multi.a_talk_gone_bad_pulls_the_onlooker_in",
+            "multi.an_onlooker_cannot_choose", "multi.attacking_a_talker_mid_conversation_starts_the_fight",
+            "multi.clicking_a_busy_talker_watches_it", "multi.escape_stops_watching_until_asked_again",
+            "multi.onlookers_see_the_conversation", "multi.onlookers_see_the_hover_and_the_pick",
+            "multi.onlookers_see_the_roll", "multi.the_talk_ending_closes_the_onlookers_panel",
+            "multi.walking_away_stops_watching", "talk.a_wound_from_the_talk_lands_when_the_fight_starts",
+        };
+        // the main campaign's named towns: town.every_<place>_villager_..., town.<place>_..._speak_like_..., under a regent
+        return names.count(name) > 0 || name.rfind("town.every_", 0) == 0 || (name.rfind("town.", 0) == 0 && name.find("_like_") != std::string::npos) ||
+            name.find("_under_the_") != std::string::npos;
+    }
+    int sSkippedMain = 0;
     uint32 sAccount = 0;
     std::set<ObjectGuid> sBotSet;
     std::vector<uint32> sAllBotGuids;
@@ -873,6 +906,11 @@ namespace
         uint32 expectedXp = 0;                   // what each of them should have earned so far
         std::set<uint32> cleared;
         int won = 0, gaveUp = 0, skipped = 0, deaths = 0, downs = 0, totalWipes = 0;
+        int helpTries = 0;                       // hands up tried on the one who is down (out of reach: they walk over)
+        int idleTurns[2] = { 0, 0 };             // turns in a row ended with the Action unused (no way to reach a foe)
+        int walkOvers = 0;                       // ...after three of those, the bot walked the long way round
+        uint64 hpSum = 0;                        // everyone's hit points in the fight, summed: a change is progress
+        uint32 lastProgress = 0;                 // when it last changed
         uint32 lastZone = 0;
         uint32 side = 0;                         // a fight they were drawn into (a group nearby pulled them): its encounter
         int sideFights = 0;
@@ -889,13 +927,17 @@ namespace
         return total;
     }
 
-    // a near teleport, acknowledged as a client would, after loading the ground there
-    void CampaignPut(Player* p, float x, float y, float z, float o, float above = 5.f)
+    // a near teleport, acknowledged as a client would, after loading the ground there. With maxDrop, a spot whose ground
+    // is further than that below (or above) z is refused - off a ledge, a level down in a city - and false comes back
+    bool CampaignPut(Player* p, float x, float y, float z, float o, float above = 5.f, float maxDrop = 0.f)
     {
         p->GetMap()->LoadGrid(x, y);
         float gz = p->GetMap()->GetHeight(x, y, z + above, true, 50.f);
+        if (maxDrop > 0.f && (gz <= INVALID_HEIGHT || std::fabs(gz - z) > maxDrop))
+            return false;
         p->NearTeleportTo(x, y, gz > INVALID_HEIGHT ? gz + 0.05f : z, o);
         AckTeleport(p);
+        return true;
     }
 
     // the level-up choices a player would click: Defense and Champion for the fighter, Evocation for the wizard, and
@@ -980,7 +1022,8 @@ namespace
         }
         float x = p->GetPositionX() + (to->GetPositionX() - p->GetPositionX()) / d * step;
         float y = p->GetPositionY() + (to->GetPositionY() - p->GetPositionY()) / d * step;
-        CampaignPut(p, x, y, p->GetPositionZ(), p->GetAngle(to), 1.f);
+        if (!CampaignPut(p, x, y, p->GetPositionZ(), p->GetAngle(to), 1.f, 2.5f))
+            return false;                        // (no path, and the straight line drops off a ledge: stay put)
         OnPlayerMoved(p, p->GetPosition());
         return true;
     }
@@ -1019,6 +1062,22 @@ namespace
         {
             sCamp.lastTurnKey[who] = key;
             sCamp.turnActs[who] = 0;
+            // three turns in a row with no way to a foe (a ledge above it, a wall between, a level down in a city): a
+            // player would walk the long way round - the bot is put beside its target, on the target's own level
+            Unit* goal = partner && IsDowned(partner) ? static_cast<Unit*>(partner) : CampaignNearestEnemy(e, p);
+            if (sCamp.idleTurns[who] >= 3 && goal && !IsDowned(p) && (p->GetExactDist(goal) > 3.f || !p->IsWithinLOSInMap(goal)))
+            {
+                Out(Acore::StringFormat("      {} found no way to {} for {} turns ({:.0f} m, {:.0f} m apart in height): walked over",
+                    p->GetName(), goal->GetName(), sCamp.idleTurns[who], p->GetExactDist(goal),
+                    std::fabs(p->GetPositionZ() - goal->GetPositionZ())));
+                float ang = goal->GetAngle(p);
+                if (!CampaignPut(p, goal->GetPositionX() + std::cos(ang) * 1.5f, goal->GetPositionY() + std::sin(ang) * 1.5f,
+                        goal->GetPositionZ(), p->GetAngle(goal), 2.f, 1.5f))
+                    CampaignPut(p, goal->GetPositionX(), goal->GetPositionY(), goal->GetPositionZ(), p->GetAngle(goal), 2.f);
+                OnPlayerMoved(p, p->GetPosition());
+                sCamp.idleTurns[who] = 0;
+                ++sCamp.walkOvers;
+            }
         }
         auto cast = [&](uint32 spell, Unit* t)
         {
@@ -1036,6 +1095,8 @@ namespace
                 sCamp.refusal[who] = Acore::StringFormat("{} refused (result {}{}{})", si ? si->SpellName[0] : "?", int(r),
                     why.empty() ? "" : ": ", why);
             }
+            else
+                sCamp.idleTurns[who] = 0;
             return r == SPELL_CAST_OK;
         };
         if (++sCamp.turnActs[who] > 8 || IsDowned(p))
@@ -1105,6 +1166,7 @@ namespace
             else
                 why = "no foe found in the fight; " + why;
             Log(p, "[campaign] passes: " + why);
+            ++sCamp.idleTurns[who];
         }
         sCamp.refusal[who].clear();
         EndTurn(p);
@@ -1129,7 +1191,7 @@ namespace
             for (EncounterDef const* def : AllEncounters())
                 if (HasCleared(p, def->id))
                     owed += def->xp;
-            if (p->GetLevel() < MAX_DND_LEVEL)
+            if (p->GetLevel() < MaxLevel())
                 CheckEq(c, TotalXp(p), owed, who + ": XP earned matches the encounters cleared");
         }
     }
@@ -1150,10 +1212,39 @@ namespace
                 sCamp.side = fe->defId ? fe->defId : 1;
                 sCamp.fightStart = now;
             }
-            if (getMSTimeDiff(sCamp.fightStart, now) > 10 * 60 * 1000)
+            // a frozen fight (nobody's hit points move for three minutes: a turn that never ends, nobody able to reach
+            // anybody) fails the run; a slog (still trading blows after ten minutes - two characters against a fight
+            // tuned for the realm's party of four) is called off and counted as given up, as a party would walk away
+            uint64 hp = 0;
+            for (Combatant const& cb : fe->order)
+                if (Unit* u = fe->GetUnit(cb))
+                    hp += u->GetHealth();
+            if (hp != sCamp.hpSum || sCamp.lastProgress < sCamp.fightStart)     // (a new fight starts the clock)
             {
-                Check(c, false, Acore::StringFormat("[{}] the fight took over 10 minutes", sCamp.cur ? sCamp.cur : sCamp.side));
-                Out(Acore::StringFormat("      [{:>3}] stalled: over 10 minutes, called off (the fight's state is in the dice log)",
+                sCamp.hpSum = hp;
+                sCamp.lastProgress = now;
+            }
+            bool frozen = getMSTimeDiff(sCamp.lastProgress, now) > 3 * 60 * 1000;
+            bool slog = !frozen && getMSTimeDiff(sCamp.fightStart, now) > 10 * 60 * 1000;
+            if (slog)
+            {
+                Out(Acore::StringFormat("      [{:>3}] zone {:>2}: CALLED OFF after 10 minutes, still going in round {} (levels {}/{}, HP "
+                    "{:.0f}%/{:.0f}%) - counted as given up", sCamp.cur ? sCamp.cur : sCamp.side,
+                    sCamp.cur ? GetEncounterDef(sCamp.cur)->zoneId : 0, fe->round, a->GetLevel(), b->GetLevel(),
+                    CampaignHealth(a), CampaignHealth(b)));
+                ++sCamp.gaveUp;
+                AbortEncounter(a);
+                AbortEncounter(b);
+                if (sCamp.cur)
+                    ++sCamp.next;
+                sCamp.cur = sCamp.side = 0;
+                sCamp.wipes = 0;
+                return false;
+            }
+            if (frozen)
+            {
+                Check(c, false, Acore::StringFormat("[{}] the fight froze: no hit points changed for 3 minutes", sCamp.cur ? sCamp.cur : sCamp.side));
+                Out(Acore::StringFormat("      [{:>3}] stalled: no hit points changed for 3 minutes, called off (the fight's state is in the dice log)",
                     sCamp.cur ? sCamp.cur : sCamp.side));
                 {
                     std::string dump = FightDump();
@@ -1245,10 +1336,26 @@ namespace
             Player* o = bots[1 - i];
             if (IsDowned(p) && o->IsAlive() && !IsDowned(o))
             {
-                CampaignPut(o, p->GetPositionX() + 1.2f, p->GetPositionY(), p->GetPositionZ(), o->GetAngle(p));
+                // beside them (1.2 m east, or on their own spot if that is off a ledge), then a hand up; a bot can't
+                // climb stairs, so after three tries the other walks over the way a player would
+                if (++sCamp.helpTries > 3)
+                {
+                    Out(Acore::StringFormat("      {} out of reach to help up ({:.0f} m): walked over", p->GetName(), o->GetDistance(p)));
+                    o->NearTeleportTo(p->GetPositionX(), p->GetPositionY(), p->GetPositionZ(), o->GetAngle(p));
+                    AckTeleport(o);
+                }
+                else if (!CampaignPut(o, p->GetPositionX() + 1.2f, p->GetPositionY(), p->GetPositionZ(), o->GetAngle(p), 5.f, 1.5f))
+                    CampaignPut(o, p->GetPositionX(), p->GetPositionY(), p->GetPositionZ(), o->GetAngle(p));
                 Prep(o, SPELL_HELP);
                 o->CastSpell(p, SPELL_HELP, false);
-                Check(c, !IsDowned(p), Acore::StringFormat("{} is helped up after the fight", p->GetName()));
+                if (!IsDowned(p))
+                    sCamp.helpTries = 0;
+                else if (sCamp.helpTries > 4)
+                {
+                    Check(c, false, Acore::StringFormat("{} is helped up after the fight", p->GetName()));
+                    GetUp(p, 1, "back on their feet");
+                    sCamp.helpTries = 0;
+                }
                 return false;
             }
             if (!p->IsAlive() && o->IsAlive())
@@ -1270,8 +1377,9 @@ namespace
         if (sCamp.next >= sCamp.order.size())
         {
             uint32 mins = getMSTimeDiff(sCamp.startedAt, now) / 60000;
-            Out(Acore::StringFormat("      campaign: {} won, {} given up, {} skipped, {} side fights; {} wipes, {} downs, {} deaths; "
-                "levels {}/{}; potions {}/{}; {} minutes", sCamp.won, sCamp.gaveUp, sCamp.skipped, sCamp.sideFights, sCamp.totalWipes,
+            Out(Acore::StringFormat("      campaign: {} won, {} given up, {} skipped, {} side fights, {} walk-overs; {} wipes, {} downs, "
+                "{} deaths; levels {}/{}; potions {}/{}; {} minutes", sCamp.won, sCamp.gaveUp, sCamp.skipped, sCamp.sideFights,
+                sCamp.walkOvers, sCamp.totalWipes,
                 sCamp.downs, sCamp.deaths, a->GetLevel(), b->GetLevel(), sCamp.potionsUsed[0], sCamp.potionsUsed[1], mins));
             return true;
         }
@@ -1350,7 +1458,8 @@ namespace
             return false;
         }
         CampaignPut(a, x, y, z, 0.f);
-        CampaignPut(b, x - 2.f, y + 1.f, z, 0.f);
+        if (!CampaignPut(b, x - 2.f, y + 1.f, z, 0.f, 5.f, 1.5f))   // beside the fighter, on the same level
+            CampaignPut(b, x, y, z, 0.f);
         a->SetOrientation(a->GetAngle(leader));
         sMsgs.clear();
         if (InGrace(a) || InGrace(b))
@@ -1366,6 +1475,7 @@ namespace
                 IsSneaking(a), IsSneaking(b), a->IsInCombat(), b->IsInCombat()));
         sCamp.cur = id;
         sCamp.fightStart = now;
+        sCamp.idleTurns[0] = sCamp.idleTurns[1] = 0;
         return false;
     }
 
@@ -1942,6 +2052,19 @@ namespace
         });
 
         // ============================================================ conditions and advantage
+        // a stock template immune to players (the Winter Veil snowman, a caged captive) still fights back - and is fought
+        add("combat.a_creature_immune_to_players_can_be_fought", [=](Script& s)
+        {
+            AddBot(s, wiz1);
+            Act(s, [](Ctx& c) { Equip(Bot(c), EQUIPMENT_SLOT_MAINHAND, 35); });
+            AddMob(s, {});
+            Act(s, [](Ctx& c) { Mob(c)->SetUnitFlag(UNIT_FLAG_IMMUNE_TO_PC); });
+            StartFight(s);
+            Expect(s, "in the fight, it is no longer immune", [](Ctx& c) { return !Mob(c)->HasUnitFlag(UNIT_FLAG_IMMUNE_TO_PC); });
+            Rig(s, { 15 }, 4);
+            Cast(s, SPELL_ATTACK);
+            Expect(s, "the attack is allowed", [](Ctx& c) { return c.v["cast"] == float(SPELL_CAST_OK); });
+        });
         add("combat.prone_target_melee_advantage", [=](Script& s)
         {
             AddBot(s, wiz1);
@@ -3533,21 +3656,48 @@ namespace
                 Check(c, !soloCall, "the queen calls no guard for one");
             });
         });
-        add("progress.the_objectives_list_every_encounter", [=](Script& s)
+        // one who fell in a fight the others won still has its XP (the game pays the dead nothing unless told to)
+        add("progress.the_fallen_still_earn_the_win", [=](Script& s)
         {
-            // Dun Morogh's fifteen names don't fit one message: the list runs on in QC^ messages, and all of them arrive
-            BotOpt o{ FIGHTER, 2, "", { "style:Defense" } };
-            o.at = true;
-            o.map = 0;
-            o.x = -5603.0f;                      // Kharanos
-            o.y = -482.0f;
-            AddBot(s, o);
-            s.Wait(1500);
+            AddBot(s, wiz1);
             Act(s, [](Ctx& c)
             {
                 Player* p = Bot(c);
+                ResetProgress(p);
+                EncounterDef const* def = nullptr;
+                for (EncounterDef const* d : AllEncounters())
+                    if (d->xp && (!def || d->xp < def->xp))
+                        def = d;
+                c.v["xp0"] = float(TotalXp(p));
+                c.v["want"] = float(def ? def->xp : 0);
+                p->KillPlayer();
+                OnEncounterWon(p, *def);
+                c.v["dead"] = p->IsAlive() ? 0.f : 1.f;
+                c.v["xp1"] = float(TotalXp(p));
+                p->ResurrectPlayer(1.0f);
+                ResetProgress(p);
+            });
+            Expect(s, "the bot was dead when the win was paid", [](Ctx& c) { return c.v["dead"] == 1.f; });
+            Expect(s, "and the XP came all the same", [](Ctx& c) { return c.v["want"] > 0.f && c.v["xp1"] - c.v["xp0"] == c.v["want"]; });
+        });
+        add("progress.the_objectives_list_every_encounter", [=](Script& s)
+        {
+            // Dun Morogh's fifteen names don't fit one message: the list runs on in QC^ messages, and all of them arrive
+            // (on the Razorman realm, the Crossroads' list: one message, every row)
+            bool const rm = IsRazorman();
+            BotOpt o{ FIGHTER, 2, "", { "style:Defense" } };
+            o.at = true;
+            o.map = rm ? 1 : 0;
+            o.x = rm ? -450.0f : -5603.0f;       // the Crossroads / Kharanos
+            o.y = rm ? -2650.0f : -482.0f;
+            AddBot(s, o);
+            s.Wait(1500);
+            Act(s, [rm](Ctx& c)
+            {
+                Player* p = Bot(c);
                 ZoneDef const* z = GetZone(DndZoneOf(p));
-                Check(c, z && z->name == "Dun Morogh", "in Dun Morogh");
+                char const* const where = rm ? "The Crossroads" : "Dun Morogh";
+                Check(c, z && z->name == where, std::string("in ") + where);
                 if (!z)
                     return;
                 sMsgs.clear();
@@ -3564,52 +3714,83 @@ namespace
                         Check(c, m.size() <= 240, "each message fits: " + m.substr(0, 20));
                 }
                 CheckEq(c, double(rows), double(z->encounters.size()), "a row for every encounter");
-                Check(c, Saw("^Frostmane Outriders|") && Saw("^The Honey Thief|"), "the last two too");
+                Check(c, rm ? Saw("^The Grounded Wind Riders|") && Saw("^The Feast-Breaker|")
+                            : Saw("^Frostmane Outriders|") && Saw("^The Honey Thief|"), "the last two too");
             });
         });
         add("progress.an_under_level_zone_warns_but_lets_you_in", [=](Script& s)
         {
             // a level-1 character in the Wetlands (a level-4 zone): not moved, not phased behind a gate, warned once
+            // (on the Razorman realm: in Orgrimmar, a level-7 zone)
+            bool const rm = IsRazorman();
+            float const x = rm ? 1600.0f : -3824.0f, y = rm ? -4380.0f : -830.0f;
             BotOpt o{ FIGHTER, 1, "", { "style:Defense" } };
             o.at = true;
-            o.map = 0;
-            o.x = -3824.0f;
-            o.y = -830.0f;
+            o.map = rm ? 1 : 0;
+            o.x = x;
+            o.y = y;
             AddBot(s, o);
             Act(s, [](Ctx&) { sMsgs.clear(); });
             s.Wait(2000);
-            Act(s, [](Ctx& c)
+            Act(s, [rm, x, y](Ctx& c)
             {
                 Player* p = Bot(c);
-                Check(c, p->GetExactDist2d(-3824.0f, -830.0f) < 3.f, "still standing where they arrived");
-                Check(c, Saw("Wetlands is a level 4 zone"), "the under-level warning");
-                Check(c, Saw("V^Wetlands: level 4"), "the warning banner");
+                Check(c, p->GetExactDist2d(x, y) < 3.f, "still standing where they arrived");
+                Check(c, Saw(rm ? "Orgrimmar is a level 7 zone" : "Wetlands is a level 4 zone"), "the under-level warning");
+                Check(c, Saw(rm ? "V^Orgrimmar: level 7" : "V^Wetlands: level 4"), "the warning banner");
                 Check(c, !Saw("requires level"), "not turned back");
-                CheckEq(c, int(p->GetPhaseMask() & (1u << 5)), 0, "no Wetlands gate phase");
+                CheckEq(c, int(p->GetPhaseMask() & (1u << 5)), 0, "no gate phase for a built zone");
                 sMsgs.clear();
             });
             s.Wait(1000);
-            Act(s, [](Ctx& c) { Check(c, !Saw("is a level 4 zone"), "warned once, not every tick"); });
+            Act(s, [rm](Ctx& c) { Check(c, !Saw(rm ? "is a level 7 zone" : "is a level 4 zone"), "warned once, not every tick"); });
         });
         add("progress.a_zone_not_built_yet_still_turns_you_back", [=](Script& s)
         {
             // the Burning Steppes (level 99, nothing built): a character inside is turned back
-            BotOpt o{ FIGHTER, 1, "", { "style:Defense" } };
+            // (on the Razorman realm: Ashenvale, over its northern border - turned back by the zone line alone. The bot
+            // stands at the Crossroads first, so it has somewhere safe to be sent back to: a bot never made at character
+            // creation has no homebind, and the fallback home there is another continent)
+            bool const rm = IsRazorman();
+            float const x = rm ? 2300.0f : -8100.0f, y = rm ? -2540.0f : -1700.0f;
+            // (level 5 there: the Crossroads' own level, so no under-level warning holds back the turn-back's line)
+            BotOpt o{ FIGHTER, rm ? 5 : 1, "", { "style:Defense" } };
             o.at = true;
-            o.map = 0;
-            o.x = -8100.0f;
-            o.y = -1700.0f;
+            o.map = rm ? 1 : 0;
+            o.x = rm ? -450.0f : x;
+            o.y = rm ? -2650.0f : y;
+            o.z = rm ? 96.0f : 0.f;                     // (just above the Crossroads' ground, which is above where Ground() looks)
             AddBot(s, o);
-            Act(s, [](Ctx&) { sMsgs.clear(); });
+            if (rm)
+            {
+                s.Wait(1000);                            // (the gate notes the Crossroads as safe ground)
+                Act(s, [x, y](Ctx& c)
+                {
+                    sMsgs.clear();                       // (from here: the gate answers within a tick of the step over)
+                    Player* p = Bot(c);
+                    Map* m = p->GetMap();
+                    m->LoadGrid(x, y);
+                    float z = m->GetHeight(x, y, 500.f, true, 1000.f);     // (Ashenvale's ground is well above Ground()'s 50)
+                    p->NearTeleportTo(x, y, (z > INVALID_HEIGHT ? z : 100.f) + 0.05f, 0.f);
+                });
+                s.Wait(300);
+                Act(s, [](Ctx& c) { AckTeleport(Bot(c)); });
+            }
+            else
+                Act(s, [](Ctx&) { sMsgs.clear(); });
             s.Wait(2000);
             Act(s, [](Ctx& c) { AckTeleport(Bot(c)); });     // a new bot has no trail: sent home, a near teleport
             s.Wait(300);
-            Act(s, [](Ctx& c)
+            Act(s, [rm, x, y](Ctx& c)
             {
                 Player* p = Bot(c);
-                Check(c, Saw("Burning Steppes requires level 99"), "the zone line turns them back");
-                Check(c, p->GetMapId() != 0 || p->GetExactDist2d(-8100.0f, -1700.0f) > 5.f, "moved out of the zone");
-                Check(c, (p->GetPhaseMask() & (1u << 11)) != 0, "a closed zone's gate phase stays on");
+                bool turned = Saw(rm ? "Ashenvale requires level 99" : "Burning Steppes requires level 99");
+                if (!turned)
+                    Out(Acore::StringFormat("      (the bot: map {} zone {} area {} at ({:.0f}, {:.0f}, {:.0f}))", p->GetMapId(),
+                        p->GetZoneId(), p->GetAreaId(), p->GetPositionX(), p->GetPositionY(), p->GetPositionZ()));
+                Check(c, turned, "the zone line turns them back");
+                Check(c, p->GetMapId() != (rm ? 1u : 0u) || p->GetExactDist2d(x, y) > 5.f, "moved out of the zone");
+                Check(c, rm || (p->GetPhaseMask() & (1u << 11)) != 0, "a closed zone's gate phase stays on");
             });
         });
         // a bot beside a town's innkeeper: the town's own inn lines (zone-scoped roles, tools/townsfolk.py)
@@ -6037,7 +6218,11 @@ namespace
             AddBot(s, wiz1);
             Act(s, [](Ctx& c)
             {
-                // every race and class (death knights aside) begins at the Coldridge Valley spot
+                // every race and class (death knights aside) begins at the Coldridge Valley spot (on the Razorman realm:
+                // the Razorfen camp below the Downs, tools/rm_world.py START)
+                bool const rm = IsRazorman();
+                uint32 const wantMap = rm ? 1 : 0, wantArea = rm ? 17 : 1;
+                float const wantX = rm ? -4590.0f : -6240.32f, wantY = rm ? -2280.0f : 331.033f;
                 int seen = 0;
                 for (uint8 race = 1; race <= RACE_DRAENEI; ++race)
                     for (uint8 cls = 1; cls < MAX_CLASSES; ++cls)
@@ -6046,8 +6231,8 @@ namespace
                         if (!info || cls == CLASS_DEATH_KNIGHT)
                             continue;
                         ++seen;
-                        bool ok = info->mapId == 0 && info->areaId == 1 && std::fabs(info->positionX + 6240.32f) < 1.f &&
-                            std::fabs(info->positionY - 331.033f) < 1.f;
+                        bool ok = info->mapId == wantMap && info->areaId == wantArea && std::fabs(info->positionX - wantX) < 1.f &&
+                            std::fabs(info->positionY - wantY) < 1.f;
                         Check(c, ok, Acore::StringFormat("race {} class {} starts on map {} area {} at ({:.0f}, {:.0f})", race, cls,
                             info->mapId, info->areaId, info->positionX, info->positionY));
                     }
@@ -8711,9 +8896,13 @@ namespace
             AddBot(s, wiz1);
             Act(s, [](Ctx& c)
             {
-                VendorItemData const* v = sObjectMgr->GetNpcVendorItemList(945);
-                Check(c, v && v->FindItemCostPair(33791, 0), "Rybrad Coldbank sells the Anvilmar Longsword +1");
-                ItemTemplate const* t = sObjectMgr->GetItemTemplate(33791);
+                // (on the Razorman realm: the Crossroads' weaponsmith and his greataxe, tools/rm_shops.py PRIZES)
+                bool const rm = IsRazorman();
+                uint32 const vendor = rm ? 3479 : 945, prize = rm ? 3195 : 33791;
+                VendorItemData const* v = sObjectMgr->GetNpcVendorItemList(vendor);
+                Check(c, v && v->FindItemCostPair(prize, 0), rm ? "Nargal Deatheye sells the Axehand Greataxe +1"
+                                                                 : "Rybrad Coldbank sells the Anvilmar Longsword +1");
+                ItemTemplate const* t = sObjectMgr->GetItemTemplate(prize);
                 Check(c, t && t->BuyPrice == 1000 * 100, "for 1000 gp (10 gold)");
                 Check(c, t && t->ItemStat[0].ItemStatType == ITEM_MOD_HIT_RATING && t->ItemStat[0].ItemStatValue == 1, "+1");
             });
@@ -9274,7 +9463,7 @@ namespace
                             Check(c, false, Acore::StringFormat("level {}: the pending choices never ran out", lvl));
                         };
                         resolve(1);
-                        for (int lvl = 2; lvl <= MAX_DND_LEVEL; ++lvl)
+                        for (int lvl = 2; lvl <= 6; ++lvl)              // (one to six on every realm: Razorman's 7 and 8 have their own test)
                         {
                             p->GiveLevel(uint8(lvl));
                             resolve(lvl);
@@ -9377,7 +9566,7 @@ namespace
             {
                 Player* p = Bot(c);
                 int zones = 0;
-                for (uint32 z = 1; z <= 40; ++z)
+                for (uint32 z = 1; z <= (IsRazorman() ? 60u : 40u); ++z)
                 {
                     ZoneDef const* zone = GetZone(z);
                     if (!zone || zone->encounters.empty())
@@ -9391,7 +9580,7 @@ namespace
                     int before = p->GetLevel();
                     sMsgs.clear();
                     // an endgame zone (past the last level): no XP at all, and every encounter pays rewards instead
-                    bool endgame = zone->minLevel >= MAX_DND_LEVEL && std::all_of(zone->encounters.begin(), zone->encounters.end(),
+                    bool endgame = zone->minLevel >= MaxLevel() && std::all_of(zone->encounters.begin(), zone->encounters.end(),
                         [](uint32 id) { EncounterDef const* d = GetEncounterDef(id); return d && d->xp == 0; });
                     for (uint32 id : zone->encounters)
                     {
@@ -9670,9 +9859,10 @@ namespace
         add("warlock.repelling_blast_becomes_searing_blast", [=](Script& s)
         {
             AddBot(s, lockAt(2, "Fiend", { "inv:Repelling Blast", "inv:Agonizing Blast" }));
+            Act(s, [](Ctx& c) { SaveSheet(Bot(c)); });
+            s.Wait(1500);                            // (the save is queued: let it land before reading the row back)
             Act(s, [](Ctx& c)
             {
-                SaveSheet(Bot(c));
                 LoadSheet(Bot(c));
                 Check(c, HasInvocation(Bot(c), "Searing Blast") && !HasInvocation(Bot(c), "Repelling Blast"), "renamed on load");
             });
@@ -12279,20 +12469,24 @@ namespace
         // the Undercity's queen: the encounter the lair and legendary tests stand by (its lair swapped for a test one,
         // the real one loaded back after)
         uint32 const QUEEN = 222;
-        auto lairFight = [](Script& s, std::vector<LairAction> lair)
+        // (on the Razorman realm: its Warchief of Winter, and one of its own encounters to clear)
+        uint32 const LAIR_BOSS = IsRazorman() ? 342 : QUEEN;
+        uint32 const LAIR_OTHER = IsRazorman() ? 338 : 206;
+        int const LAIR_LEVEL = IsRazorman() ? 7 : 6;
+        auto lairFight = [LAIR_BOSS, LAIR_LEVEL](Script& s, std::vector<LairAction> lair)
         {
-            WorldSetup(s, 222, 0.f, DWARF, 6);
-            Act(s, [lair](Ctx& c)
+            WorldSetup(s, LAIR_BOSS, 0.f, DWARF, LAIR_LEVEL);
+            Act(s, [lair, LAIR_BOSS](Ctx& c)
             {
                 if (Skipped(c))
                     return;
-                SetTestLair(222, lair);
+                SetTestLair(LAIR_BOSS, lair);
                 ClearMsgs();
                 c.v["th"] = float(GetSheet(Bot(c)).tempHp);
                 Mob(c, 0)->SetFaction(14);
                 sFallback = 3;                       // every die a 3: saves fail against DC 30, 2d6 is 6
                 StartEncounter(Mob(c, 0), Bot(c));
-                Check(c, InCombat(Bot(c)), "the fight with the queen starts");
+                Check(c, InCombat(Bot(c)), "the boss fight starts");
             });
             s.Until([](Ctx& c)
             {
@@ -12311,8 +12505,8 @@ namespace
         };
         add("endgame.a_boss_takes_legendary_actions_even_alone", [=](Script& s)
         {
-            WorldSetup(s, QUEEN, 0.f, DWARF, 6);
-            Act(s, [](Ctx& c)
+            WorldSetup(s, LAIR_BOSS, 0.f, DWARF, LAIR_LEVEL);
+            Act(s, [LAIR_BOSS, LAIR_OTHER](Ctx& c)
             {
                 if (Skipped(c))
                     return;
@@ -12416,8 +12610,8 @@ namespace
         add("endgame.a_lair_action_the_party_took_away_stays_off", [=](Script& s)
         {
             // the only lair action is switched off by clearing another encounter first: nothing happens
-            WorldSetup(s, QUEEN, 0.f, DWARF, 6);
-            Act(s, [](Ctx& c)
+            WorldSetup(s, LAIR_BOSS, 0.f, DWARF, LAIR_LEVEL);
+            Act(s, [LAIR_BOSS, LAIR_OTHER](Ctx& c)
             {
                 if (Skipped(c))
                     return;
@@ -12426,15 +12620,15 @@ namespace
                 a.name = "Test Burst";
                 a.dice = Dice{ 2, 6, 0 };
                 a.dc = 30;
-                a.stop = "cleared:206";
+                a.stop = "cleared:" + std::to_string(LAIR_OTHER);
                 std::vector<Player*> party{ Bot(c) };
                 Check(c, !LairStopped(a, party), "not cleared yet: the action is on");
-                OnEncounterWon(Bot(c), *GetEncounterDef(206));
+                OnEncounterWon(Bot(c), *GetEncounterDef(LAIR_OTHER));
                 Check(c, LairStopped(a, party), "cleared: it's off");
                 a.stop = "found:no_such_flag";
                 Check(c, !LairStopped(a, party), "a find nobody made leaves it on");
-                a.stop = "cleared:206";
-                SetTestLair(222, { a });
+                a.stop = "cleared:" + std::to_string(LAIR_OTHER);
+                SetTestLair(LAIR_BOSS, { a });
                 ClearMsgs();
                 Mob(c, 0)->SetFaction(14);
                 StartEncounter(Mob(c, 0), Bot(c));
@@ -12448,6 +12642,348 @@ namespace
                 Check(c, !SawBy(Bot(c), "[Lair]"), "and the lair stays quiet");
             });
             lairDone(s);
+        });
+
+        // ------------------------------------------------------------ boss phases and the lair actions that wait on them
+        // (tools/endgame.py LAIR_KINDS; DndCombat.cpp LairRound). The main campaign's queen, or Razorman's Warchief
+        uint32 const PHASE_BOSS = IsRazorman() ? 342 : QUEEN;
+        int const PHASE_LEVEL = IsRazorman() ? 7 : 6;
+        auto phaseFight = [PHASE_BOSS, PHASE_LEVEL](Script& s, std::vector<LairAction> lair, Kind kind)
+        {
+            WorldSetup(s, PHASE_BOSS, 0.f, kind, PHASE_LEVEL);
+            Act(s, [lair, PHASE_BOSS](Ctx& c)
+            {
+                if (Skipped(c))
+                    return;
+                SetTestLair(PHASE_BOSS, lair);
+                ClearMsgs();
+                c.v["th"] = float(GetSheet(Bot(c)).tempHp);
+                c.v["display"] = float(Mob(c, 0)->GetDisplayId());
+                Mob(c, 0)->SetFaction(14);
+                sFallback = 3;                       // every die a 3
+                StartEncounter(Mob(c, 0), Bot(c));
+                Check(c, InCombat(Bot(c)), "the fight with the boss starts");
+            });
+        };
+        auto phaseDone = [restoreGroup](Script& s)
+        {
+            Act(s, [](Ctx& c)
+            {
+                sFallback = 0;
+                LoadEndgame();
+                if (!Skipped(c) && !c.mobs.empty())
+                    if (Creature* m = Mob(c, 0))
+                        m->SetDisplayId(m->GetNativeDisplayId());
+            });
+            restoreGroup(s);
+        };
+        add("endgame.a_boss_phase_comes_once_at_its_mark", [=](Script& s)
+        {
+            LairAction ph;
+            ph.kind = "phase";
+            ph.name = "Test Phase";
+            ph.text = "the boss changes";
+            ph.dice = Dice{ 1, 4, 0 };
+            ph.entry = 4527;
+            ph.most = 100;                           // at full health already: the first round
+            phaseFight(s, { ph }, DWARF);
+            s.Until([](Ctx& c)
+            {
+                return Skipped(c) || SawBy(Bot(c), "[Test Phase]");
+            }, "the phase at the top of the first round", 8000);
+            Act(s, [](Ctx& c)
+            {
+                if (Skipped(c))
+                    return;
+                CheckEq(c, double(Mob(c, 0)->GetDisplayId()), 4527, "the boss takes its new look");
+                Check(c, Enc(c) && (Enc(c)->lairPhases & 1u), "the phase is marked as happened");
+                Check(c, SawBy(Bot(c), "recovers"), "and it heals what the phase says");
+                Check(c, !SawBy(Bot(c), "[Lair]"), "the phase was the round's lair action");
+            });
+            s.Wait(6000);
+            Act(s, [](Ctx& c)
+            {
+                if (Skipped(c))
+                    return;
+                int times = 0;
+                for (std::string const& m : sMsgs)
+                    times += m.find("[Test Phase]") != std::string::npos;
+                Check(c, times <= 1, "it never comes a second time");
+            });
+            phaseDone(s);
+        });
+        add("endgame.a_lair_action_waits_for_its_phase", [=](Script& s)
+        {
+            // "before:1": off until the first phase - and the phase never comes (its mark is 0%)
+            LairAction ph, burst;
+            ph.kind = "phase";
+            ph.name = "Test Phase";
+            ph.most = 0;
+            burst.kind = "burst";
+            burst.name = "Test Burst";
+            burst.dice = Dice{ 2, 6, 0 };
+            burst.dc = 30;
+            burst.radius = 4.f;
+            burst.stop = "before:1";
+            phaseFight(s, { ph, burst }, DWARF);
+            s.Wait(3000);
+            Act(s, [](Ctx& c)
+            {
+                if (Skipped(c))
+                    return;
+                Check(c, InCombat(Bot(c)) && Enc(c) && Enc(c)->round >= 1, "the first round has begun");
+                Check(c, !SawBy(Bot(c), "[Lair]"), "the burst waits for a phase that hasn't come");
+                Check(c, !SawBy(Bot(c), "[Test Phase]"), "and the phase waits for its mark");
+            });
+            phaseDone(s);
+        });
+        add("endgame.a_lair_action_ends_with_its_phase", [=](Script& s)
+        {
+            // "after:1": on until the first phase - which hasn't come, so it acts
+            LairAction ph, burst;
+            ph.kind = "phase";
+            ph.name = "Test Phase";
+            ph.most = 0;
+            burst.kind = "burst";
+            burst.name = "Test Burst";
+            burst.dice = Dice{ 2, 6, 0 };
+            burst.dc = 30;
+            burst.radius = 4.f;
+            burst.stop = "after:1";
+            phaseFight(s, { ph, burst }, DWARF);
+            s.Until([](Ctx& c) { return Skipped(c) || SawBy(Bot(c), "[Lair] Test Burst"); },
+                "the burst before any phase", 8000);
+            phaseDone(s);
+        });
+        add("endgame.a_reward_waits_on_its_story", [=](Script& s)
+        {
+            // one reward always, one only for the merciful ending: the bot that ends it the other way gets only the first
+            AddBot(s, { FIGHTER, PHASE_LEVEL });
+            AddBot(s, { FIGHTER, PHASE_LEVEL });
+            Act(s, [PHASE_BOSS](Ctx& c)
+            {
+                EncounterDef const* def = GetEncounterDef(PHASE_BOSS);
+                Check(c, def != nullptr, "the boss's encounter exists");
+                if (!def)
+                    return;
+                StoryTestSet("story:test_merciful", 0);
+                SetTestReward(PHASE_BOSS, 0, 0, 500, 0, "story:test_merciful");
+                Player* p = Bot(c, 0);
+                uint32 money = p->GetMoney();
+                OnEncounterWon(p, *def);
+                CheckEq(c, double(p->GetMoney() - money), 0, "the merciful ending's reward: not for this one");
+                StoryTestSet("story:test_merciful", 1);
+                Player* q = Bot(c, 1);
+                money = q->GetMoney();
+                OnEncounterWon(q, *def);
+                CheckEq(c, double(q->GetMoney() - money), 500, "and paid once the story says it ended that way");
+                StoryTestSet("story:test_merciful", 0);
+                LoadEndgame();
+            });
+        });
+
+        // ------------------------------------------------------------ Razorman Christmas: the realm's own rules
+        // (run on the Razorman test realm: `selftest.py --realm razorman-test razorman`)
+        add("razorman.the_realm_runs_from_one_to_eight", [=](Script& s)
+        {
+            AddBot(s, { FIGHTER, 1 });
+            Act(s, [](Ctx& c)
+            {
+                if (!IsRazorman())
+                {
+                    Out("      (skipped: not the Razorman realm)");
+                    return;
+                }
+                CheckEq(c, MaxLevel(), 8, "Dnd.MaxLevel: 8");
+                for (uint32 z = 40; z <= 46; ++z)
+                {
+                    ZoneDef const* zone = GetZone(z);
+                    Check(c, zone != nullptr, Acore::StringFormat("zone {} is loaded", z));
+                    if (zone)
+                        CheckEq(c, zone->minLevel, int(z) - 39, zone->name + ": one zone a level");
+                }
+                Player* p = Bot(c);
+                p->GiveLevel(8);
+                CheckEq(c, double(p->GetLevel()), 8, "a hero reaches level 8");
+            });
+        });
+        add("razorman.heroes_are_quillboar_of_their_tribe", [=](Script& s)
+        {
+            AddBot(s, { FIGHTER, 1, "", { "subrace:Razorfen" } });
+            AddBot(s, { WIZ, 1, "", { "subrace:Bristleback" } });
+            AddBot(s, { FIGHTER, 1, "", { "subrace:Razormane" } });
+            Act(s, [](Ctx& c)
+            {
+                if (!IsRazorman())
+                {
+                    Out("      (skipped: not the Razorman realm)");
+                    return;
+                }
+                std::vector<char const*> tribes = SubracesOf(RACE_HUMAN);
+                CheckEq(c, double(tribes.size()), 3, "every race chooses one of three tribes");
+                uint32 const want[] = { 6109, 6092, 1218 };
+                char const* const what[] = { "a Razorfen warrior", "a Bristleback mystic", "a Razormane warrior" };
+                for (int i = 0; i < 3; ++i)
+                {
+                    Player* p = Bot(c, i);
+                    KeepQuillboarLook(p);
+                    CheckEq(c, double(p->GetNativeDisplayId()), want[i], std::string(what[i]) + ": the tribe's own model");
+                    CheckEq(c, double(p->GetDisplayId()), want[i], std::string(what[i]) + ": and wears it");
+                }
+                Player* p = Bot(c, 0);
+                p->SetDisplayId(4527);                  // a morph over the top (a disguise, a Wild Shape)
+                KeepQuillboarLook(p);
+                CheckEq(c, double(p->GetDisplayId()), 4527, "a morph is left alone");
+                p->SetDisplayId(p->GetNativeDisplayId());
+            });
+        });
+        add("razorman.evasion_takes_nothing_on_a_save", [=](Script& s)
+        {
+            if (!IsRazorman())
+                return;                              // (a rogue of 7: only the Razorman realm goes that high)
+            LairAction a;
+            a.kind = "burst";
+            a.name = "Test Burst";
+            a.dice = Dice{ 2, 6, 0 };
+            a.save = DEX;
+            a.dc = 1;                                // any roll saves
+            a.radius = 4.f;
+            phaseFight(s, { a }, ROGUE);
+            s.Until([](Ctx& c)
+            {
+                if (Skipped(c))
+                    return true;
+                if (!SawBy(Bot(c), "[Lair]"))
+                    return false;
+                c.v["after"] = float(GetSheet(Bot(c)).tempHp);
+                return true;
+            }, "the lair to act", 8000);
+            Act(s, [](Ctx& c)
+            {
+                if (Skipped(c))
+                    return;
+                Check(c, HasEvasion(Bot(c)), "a rogue of 7 has Evasion");
+                CheckEq(c, c.v["th"] - c.v["after"], 0, "saved: Evasion takes none of it");
+            });
+            phaseDone(s);
+        });
+        add("razorman.evasion_takes_half_on_a_failure", [=](Script& s)
+        {
+            if (!IsRazorman())
+                return;
+            LairAction a;
+            a.kind = "burst";
+            a.name = "Test Burst";
+            a.dice = Dice{ 2, 6, 0 };
+            a.save = DEX;
+            a.dc = 30;                               // no roll saves
+            a.radius = 4.f;
+            phaseFight(s, { a }, ROGUE);
+            s.Until([](Ctx& c)
+            {
+                if (Skipped(c))
+                    return true;
+                if (!SawBy(Bot(c), "[Lair]"))
+                    return false;
+                c.v["after"] = float(GetSheet(Bot(c)).tempHp);
+                return true;
+            }, "the lair to act", 8000);
+            Act(s, [](Ctx& c)
+            {
+                if (Skipped(c))
+                    return;
+                CheckEq(c, c.v["th"] - c.v["after"], 3, "failed: half of 6");
+            });
+            phaseDone(s);
+        });
+        add("razorman.the_plan_opens_the_gate_its_own_way", [=](Script& s)
+        {
+            AddBot(s, { FIGHTER, 7 });
+            Act(s, [](Ctx& c)
+            {
+                if (!IsRazorman())
+                {
+                    Out("      (skipped: not the Razorman realm)");
+                    return;
+                }
+                char const* const plans[] = { "story:plan_masque", "story:plan_gift", "story:plan_sappers", "story:plan_bold" };
+                for (char const* k : plans)
+                    StoryTestSet(k, 0);
+                CheckEq(c, double(StoryStartNode(335, 33501)), 33501, "no plan: the gate's own opening");
+                uint32 const nodes[] = { 33508, 33509, 33510 };
+                for (int i = 0; i < 3; ++i)
+                {
+                    StoryTestSet(plans[i], 1);
+                    CheckEq(c, double(StoryStartNode(335, 33501)), nodes[i], std::string(plans[i]) + ": its own way in");
+                    Check(c, StoryAbsent(338) == (i == 2), std::string(plans[i]) + (i == 2 ? ": the sentries never meet you"
+                                                                                       : ": the sentries are on the wall"));
+                    StoryTestSet(plans[i], 0);
+                }
+            });
+        });
+        add("razorman.the_warchief_of_winter_as_written", [=](Script& s)
+        {
+            AddBot(s, { FIGHTER, 7 });
+            Act(s, [](Ctx& c)
+            {
+                if (!IsRazorman())
+                {
+                    Out("      (skipped: not the Razorman realm)");
+                    return;
+                }
+                LoadEndgame();
+                std::vector<LairAction> const* lair = GetLair(342);
+                Check(c, lair && lair->size() == 8, "the Warchief's hold has eight lair actions");
+                if (!lair || lair->size() < 8)
+                    return;
+                Check(c, (*lair)[0].kind == "phase" && (*lair)[0].most == 60 && (*lair)[0].entry == 4527,
+                    "at 60%: the disguise tears, and he is Thrall");
+                Check(c, (*lair)[1].kind == "phase" && (*lair)[1].most == 30, "at 30%: Winter's Wrath");
+                int waits = 0;
+                for (LairAction const& a : *lair)
+                    waits += a.stop.rfind("before:", 0) == 0 || a.stop.rfind("after:", 0) == 0;
+                CheckEq(c, waits, 3, "three actions keyed to his phases");
+                Check(c, HasRewards(342) && HasRewards(341) && HasRewards(312) && HasRewards(334),
+                    "the finale, the tree, the carver and the planning fire pay rewards");
+                EncounterDef const* def = GetEncounterDef(342);
+                Check(c, def && def->xp == 1600, "and the Warchief still pays XP (a levelled zone)");
+                for (uint32 t = 181; t <= 186; ++t)
+                    Check(c, sCharTitlesStore.LookupEntry(t) != nullptr, Acore::StringFormat("title {} is in CharTitles.dbc", t));
+            });
+        });
+        add("razorman.a_title_for_how_the_warchief_was_met", [=](Script& s)
+        {
+            AddBot(s, { FIGHTER, 7 });
+            AddBot(s, { FIGHTER, 7 });
+            Act(s, [](Ctx& c)
+            {
+                if (!IsRazorman())
+                {
+                    Out("      (skipped: not the Razorman realm)");
+                    return;
+                }
+                EncounterDef const* def = GetEncounterDef(342);
+                CharTitlesEntry const* hero = sCharTitlesStore.LookupEntry(181);
+                CharTitlesEntry const* merry = sCharTitlesStore.LookupEntry(182);
+                CharTitlesEntry const* bane = sCharTitlesStore.LookupEntry(183);
+                Check(c, def && hero && merry && bane, "the encounter and its titles");
+                if (!def || !hero || !merry || !bane)
+                    return;
+                int was[2] = { StoryValue("story:thrall_redeemed"), StoryValue("story:thrall_beaten") };
+                StoryTestSet("story:thrall_redeemed", 0);
+                StoryTestSet("story:thrall_beaten", 1);
+                Player* p = Bot(c, 0);
+                OnEncounterWon(p, *def);
+                Check(c, p->HasTitle(hero), "beaten: the hero's title");
+                Check(c, p->HasTitle(bane) && !p->HasTitle(merry), "and the bane's, not the merry one");
+                StoryTestSet("story:thrall_beaten", 0);
+                StoryTestSet("story:thrall_redeemed", 1);
+                Player* q = Bot(c, 1);
+                OnEncounterWon(q, *def);
+                Check(c, q->HasTitle(hero) && q->HasTitle(merry) && !q->HasTitle(bane), "redeemed: the merry one instead");
+                StoryTestSet("story:thrall_redeemed", was[0]);
+                StoryTestSet("story:thrall_beaten", was[1]);
+            });
         });
 
         add("multi.a_friendly_talker_can_be_attacked_between_fights", [=](Script& s)
@@ -12505,9 +13041,16 @@ namespace
             f.x = -6240.f;
             f.y = 331.f;
             f.z = 383.f;
+            if (IsRazorman())                      // Razorman Christmas: the Razorfen camp below the Downs
+            {
+                f.map = 1;
+                f.x = -4584.f;
+                f.y = -2284.f;
+                f.z = 91.f;
+            }
             BotOpt w = f;
             w.kind = WIZ;
-            w.x = -6238.f;
+            w.x = f.x + 2.f;
             AddBot(s, f);
             AddBot(s, w);
             Act(s, [](Ctx& c)
@@ -12686,10 +13229,16 @@ namespace
         sAccount = AccountMgr::GetId("DND");
         sTests.clear();
         // no filter: the quick suites; "all": everything; anything else: the tests whose name contains it
+        sSkippedMain = 0;
         for (TestDef& t : Catalogue())
             if ((filter == "all" && t.name.rfind("campaign.", 0) != 0) ||
                 (filter != "all" && (filter.empty() ? !t.slow : t.name.find(filter) != std::string::npos)))
-                sTests.push_back(std::move(t));
+            {
+                if (IsRazorman() && MainContentOnly(t.name))
+                    ++sSkippedMain;
+                else
+                    sTests.push_back(std::move(t));
+            }
         if (sTests.empty())
         {
             handler->PSendSysMessage("mod-dnd selftest: no test matches \"{}\".", filter);
@@ -12711,6 +13260,8 @@ namespace
         SetTunedPartySize(1);                    // the tests count on a creature's own stat block unless they say
         sRunning = true;
         Out(Acore::StringFormat("START {} tests{}", sTests.size(), filter.empty() ? "" : " matching \"" + filter + "\""));
+        if (sSkippedMain)
+            Out(Acore::StringFormat("SKIP  {} tests built on the main campaign's content (not on this realm)", sSkippedMain));
         handler->PSendSysMessage("mod-dnd selftest: {} tests started; results in {}", sTests.size(), path);
     }
 

@@ -125,7 +125,7 @@ namespace Dnd
         uint32 earned = p->GetUInt32Value(PLAYER_XP);
         for (uint8 l = 1; l < p->GetLevel(); ++l)
             earned += sObjectMgr->GetXPForLevel(l);
-        if (earned >= owed || p->GetLevel() >= MAX_DND_LEVEL)
+        if (earned >= owed || p->GetLevel() >= MaxLevel())
             return;
         uint32 missing = owed - earned;
         Log(p, Acore::StringFormat("|cff40ff40+{} XP|r |cff909090(earned before the server went down, not saved in time - "
@@ -180,7 +180,9 @@ namespace Dnd
         if (xp)
         {
             Log(p, Acore::StringFormat("|cff40ff40+{} XP|r", xp));
-            p->GiveXP(xp, nullptr);
+            // (the last flag lets it through to someone who fell in the fight: GiveXP pays nothing to the dead
+            // otherwise, and they kept the clear with none of its XP)
+            p->GiveXP(xp, nullptr, 1.0f, true);
         }
         GiveRewards(p, def);                 // (the endgame's pay: items, coin, titles)
 

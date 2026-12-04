@@ -762,21 +762,28 @@ namespace Dnd
     // All Trades (half proficiency, from 2)
     int InitiativeBonus(Player* p)
     {
+        bool athlete = IsFighter(p) && Level(p) >= 7 && IsSubclass(p, "Champion");     // Remarkable Athlete
         return AbilityMod(p, DEX) + (HasFeat(p, "Alert") ? 5 : 0) + ItemInitiative(p) +
-            (IsClass(p, CLASS_BARD) && Level(p) >= 2 ? Prof(Level(p)) / 2 : 0);
+            (IsClass(p, CLASS_BARD) && Level(p) >= 2 ? Prof(Level(p)) / 2 : 0) + (athlete ? (Prof(Level(p)) + 1) / 2 : 0);
     }
 
     static Combatant MakeCombatant(Unit* u, std::string& rollText)
     {
         if (Player* rider = u->ToPlayer())
             DismountPlayer(rider);               // nobody fights from the saddle
+        // a creature in a fight can be fought: some encounters reuse a stock template that is immune to players (a
+        // Winter Veil snowman, a caged captive, a city grunt) and every attack and spell at it was refused as a bad
+        // target. Only this creature, for this life: a respawn reads the template's flags again
+        if (Creature* cr = u->ToCreature())
+            cr->RemoveUnitFlag(UNIT_FLAG_IMMUNE_TO_PC | UNIT_FLAG_NON_ATTACKABLE | UNIT_FLAG_NOT_SELECTABLE);
         Combatant c;
         c.guid = u->GetGUID();
         c.player = u->IsPlayer();
         c.name = u->GetName();
         c.dexMod = AbilityMod(u, DEX);
-        // Alert: +5 to initiative
-        D20Result r = RollD20(u->IsPlayer() ? InitiativeBonus(u->ToPlayer()) : c.dexMod, 0);
+        // Alert: +5 to initiative; Feral Instinct (a barbarian from 7): advantage on it
+        Player* up = u->ToPlayer();
+        D20Result r = RollD20(up ? InitiativeBonus(up) : c.dexMod, up && IsClass(up, CLASS_BARBARIAN) && Level(up) >= 7 ? 1 : 0);
         c.initiative = r.total;
         if (c.player)
             ApplyPreBuffs(c);                // Bless, Haste... cast before the fight (DndSpells.cpp)
@@ -1435,7 +1442,7 @@ namespace Dnd
             for (Player* p : players)
             {
                 Log(p, Acore::StringFormat("|cff40ff40+{} XP|r", share));
-                p->GiveXP(share, nullptr);
+                p->GiveXP(share, nullptr, 1.0f, true);     // (the fallen too - see OnEncounterWon)
             }
         Cleanup(e);
     }
@@ -1745,9 +1752,12 @@ namespace Dnd
             int bonus = SaveBonus(u, DEX);
             D20Result r = RollD20(bonus, 0);
             bool saved = r.total >= 13;
+            bool evade = HasEvasion(u);          // Evasion: none on a save, half on a failure
             std::string detail;
             int dmg = Dice{ 2, 8, 0 }.Roll(false, detail);
-            if (saved)
+            if (saved && evade)
+                dmg = 0;
+            else if (saved || evade)
                 dmg /= 2;
             Broadcast(e, Acore::StringFormat("|cffd0e8ffLightning strikes {}!|r DEX save {} vs DC 13: {}. {} = |cffffffff{}|r Lightning{}",
                 Name(u), r.text, saved ? "half" : "full", detail, dmg, saved ? " (halved)" : ""));
@@ -1812,9 +1822,42 @@ namespace Dnd
         }
         if (!boss || party.empty())
             return;                              // the lair answers its master, and only while there's someone to hurt
+        // a phase: once, the first round the boss starts at or under its mark - that is the round's lair action
+        for (int i = 0; i < int(lair->size()) && i < 32; ++i)
+        {
+            LairAction const& ph = (*lair)[i];
+            if (ph.kind != "phase" || (e.lairPhases & (1u << i)) || LairStopped(ph, party) ||
+                boss->GetHealthPct() > float(ph.most))
+                continue;
+            e.lairPhases |= 1u << i;
+            e.lairLast = i;
+            Broadcast(e, Acore::StringFormat("|cffd080ff[{}]|r {}", ph.name, ph.text));
+            if (ph.entry)
+                boss->SetDisplayId(ph.entry);
+            if (ph.dice.count)
+            {
+                std::string detail;
+                int heal = ph.dice.Roll(false, detail);
+                Broadcast(e, Acore::StringFormat("   {} recovers {} = |cff60ff60{}|r hit points.", boss->GetName(), detail, heal));
+                ApplyHeal(boss, boss, heal, nullptr);
+            }
+            return;
+        }
+        // "before:<n>" / "after:<n>": a lair action that waits for one of the boss's phases, or ends with it
+        auto phased = [&](LairAction const& a) {
+            bool before = a.stop.rfind("before:", 0) == 0, after = a.stop.rfind("after:", 0) == 0;
+            if (!before && !after)
+                return false;
+            int n = std::atoi(a.stop.c_str() + (before ? 7 : 6)) - 1;
+            bool happened = n >= 0 && n < 32 && (e.lairPhases & (1u << n));
+            return before ? !happened : happened;
+        };
         // off: stopped by something the party did, or meant only for a bigger party than the fights are tuned for
         int tuned = TunedPartySize();
-        auto off = [&](int i) { return (*lair)[i].partyMin > tuned || LairStopped((*lair)[i], party); };
+        auto off = [&](int i) {
+            LairAction const& a = (*lair)[i];
+            return a.kind == "phase" || a.partyMin > tuned || LairStopped(a, party) || phased(a);
+        };
         std::vector<int> pick;
         for (int i = 0; i < int(lair->size()); ++i)
             if (i != e.lairLast && !off(i))
@@ -1880,10 +1923,13 @@ namespace Dnd
             }
             std::string detail;
             int dmg = a.dice.Roll(false, detail);
-            if (saved)
+            bool evade = a.save == DEX && HasEvasion(p);         // Evasion: none on a save, half on a failure
+            if (saved && evade)
+                dmg = 0;
+            else if (saved || evade)
                 dmg /= 2;
             Broadcast(e, Acore::StringFormat("   {}: {} = |cffffffff{}|r {}{}", p->GetName(), detail, dmg, DmgTypeNames[a.type],
-                saved ? " (halved)" : ""));
+                saved && evade ? " (Evasion)" : (saved || evade ? " (halved)" : "")));
             DamageCtx d;
             d.attacker = boss;
             d.victim = p;
@@ -1929,6 +1975,7 @@ namespace Dnd
         c.gwmReady = false;
         c.meleeAttacked.clear();
         c.sneakUsed = false;
+        c.divineUsed = false;
         c.attackedUnarmed = false;
         c.attackedLight = false;
         c.stepJump = false;
