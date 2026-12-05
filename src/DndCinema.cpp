@@ -100,6 +100,7 @@ namespace Dnd
         std::unordered_map<ObjectGuid, Showing> sShowings;
         struct Pending { uint32 cinema = 0; bool helloSeen = false; uint32 left = 0; };
         std::unordered_map<ObjectGuid, Pending> sPending;
+        std::unordered_map<ObjectGuid, std::string> sHeldWelcome;   // a new hero's welcome, for after the prologue
 
         void LoadCinemas()
         {
@@ -557,6 +558,24 @@ namespace Dnd
         if (p->GetMap())
             p->GetMap()->SendZoneWeather(p->GetZoneId(), p);
         Send(p, finished ? "KI^end" : "KI^end^skipped");
+        AfterPrologue(p);
+    }
+
+    bool CinemaHolds(Player* p) { return p && (InCinema(p) || sPending.count(p->GetGUID()) != 0); }
+
+    void HoldForPrologue(Player* p, std::string const& line) { sHeldWelcome[p->GetGUID()] = line; }
+
+    // the scene over (or it couldn't start): what a new hero was kept from meanwhile - their class's welcome, the choices
+    // still to make (tribe, feat, subclass...) and character creation
+    void AfterPrologue(Player* p)
+    {
+        auto itr = sHeldWelcome.find(p->GetGUID());
+        if (itr != sHeldWelcome.end())
+        {
+            Log(p, itr->second);
+            sHeldWelcome.erase(itr);
+        }
+        PushPendingChoices(p);
         if (!GetSheet(p).created)
             Send(p, "C^open");                       // a new character: on to making them
     }
@@ -602,8 +621,8 @@ namespace Dnd
                 {
                     uint32 id = pit->second.cinema;
                     sPending.erase(pit);
-                    if (!StartCinema(p, id, 1.f) && !GetSheet(p).created)
-                        Send(p, "C^open");
+                    if (!StartCinema(p, id, 1.f))
+                        AfterPrologue(p);
                 }
             }
         }
@@ -665,6 +684,7 @@ namespace Dnd
     {
         StopCinema(p, false);
         sPending.erase(p->GetGUID());
+        sHeldWelcome.erase(p->GetGUID());
     }
 
     // (the self-tests: what a showing holds)

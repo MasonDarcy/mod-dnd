@@ -1116,6 +1116,9 @@ namespace Dnd
     ObjectGuid CinemaCamera(Player* p);
     std::vector<ObjectGuid> CinemaCast(Player* p);
     bool CinemaPending(Player* p);
+    bool CinemaHolds(Player* p);              // a scene queued or playing: a new hero's choices and creation wait for it
+    void HoldForPrologue(Player* p, std::string const& line);   // a line for the log once the scene is over
+    void AfterPrologue(Player* p);            // the scene over: the held welcome, the choices, character creation
     // a scene's marks and shots, for the staging test: the cast's own marks first (kind "mark"), then every cam / place /
     // walk / run beat in order (a shot: x, y, z what it looks at, o the way, num how far back, glide its ms to get there)
     struct CineMark { std::string kind; uint8 actor; float x, y, z, o, num; int32 glide; };

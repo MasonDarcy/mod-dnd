@@ -14261,6 +14261,10 @@ namespace
                 ClearMsgs();
                 QueueFirstLoginCinema(p);
                 Check(c, CinemaPending(p), "a first login queues the prologue");
+                SetupNewCharacter(p);                // (the first-login hook: the kit, the welcome, the choices)
+                PushPendingChoices(p);               // (and the login hook's)
+                Check(c, MsgsBy(p, "LP^").empty(), "no choice to make (tribe, feat...) comes up before the prologue");
+                Check(c, !SawBy(p, "Welcome, "), "nor the class's welcome");
                 HandleClientMessage(p, "hello");
                 Check(c, !GotExact(p, "C^open"), "character creation waits for it");
                 Check(c, !InCinema(p), "it starts a moment after the addon is up, not at once");
@@ -14276,9 +14280,13 @@ namespace
                 HandleClientMessage(p, "hello");     // a /reload in the middle of it
                 Check(c, GotExact(p, "KI^start^Thornfeast Eve^resume"), "a /reload picks the scene back up");
                 Check(c, !GotExact(p, "C^open"), "and creation still waits");
+                PushPendingChoices(p);               // (the Classes window's "choose now" mid-scene)
+                Check(c, MsgsBy(p, "LP^").empty(), "and so do the choices");
                 HandleClientMessage(p, "cine^skip");
                 Check(c, GotExact(p, "KI^end^skipped"), "skipped");
                 Check(c, GotExact(p, "C^open"), "and on to making the character");
+                Check(c, !MsgsBy(p, "LP^").empty(), "the choices come up now");
+                Check(c, SawBy(p, "Welcome, "), "after the class's welcome");
                 Check(c, !CinemaPending(p), "nothing left queued");
             });
             expectRestored(s, "after the first login");
@@ -14296,6 +14304,22 @@ namespace
                 HandleClientMessage(p, "cine^skip");
             });
             expectRestored(s, "after /prologue");
+        });
+
+        add("kit.a_new_hero_starts_with_four_bags", [=](Script& s)
+        {
+            AddBot(s, atCamp);                       // (made as a new character is: SetupNewCharacter)
+            Act(s, [](Ctx& c)
+            {
+                Player* p = Bot(c);
+                for (uint8 slot = INVENTORY_SLOT_BAG_START; slot < INVENTORY_SLOT_BAG_END; ++slot)
+                {
+                    Bag* bag = p->GetBagByPos(slot);
+                    Check(c, bag && bag->GetBagSize() == 12,
+                        Acore::StringFormat("bag slot {}: a 12-slot bag ({})", slot - INVENTORY_SLOT_BAG_START + 1,
+                            bag ? std::to_string(bag->GetBagSize()) + " slots" : "empty"));
+                }
+            });
         });
 
         add("multi.a_friendly_talker_can_be_attacked_between_fights", [=](Script& s)

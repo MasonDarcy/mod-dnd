@@ -7504,6 +7504,8 @@ namespace Dnd
             p->StoreNewItemInBestSlots(6948, 1);
     }
 
+    uint32 const STARTER_BAG = 1725;             // Large Knapsack: 12 slots - a new hero starts with four
+
     static void EquipItem(Player* p, uint8 slot, uint32 item)
     {
         if (p->GetItemByPos(INVENTORY_SLOT_BAG_0, slot))
@@ -7519,6 +7521,13 @@ namespace Dnd
             if (Item* item = p->GetItemByPos(INVENTORY_SLOT_BAG_0, slot))
                 if (item->GetTemplate()->Class == ITEM_CLASS_CONSUMABLE)
                     p->DestroyItem(INVENTORY_SLOT_BAG_0, slot, true);
+        for (uint8 slot = INVENTORY_SLOT_BAG_START; slot < INVENTORY_SLOT_BAG_END; ++slot)   // four 12-slot bags
+        {
+            uint16 dest = 0;
+            if (!p->GetItemByPos(INVENTORY_SLOT_BAG_0, slot) &&
+                p->CanEquipNewItem(slot, dest, STARTER_BAG, false) == EQUIP_ERR_OK)
+                p->EquipNewItem(dest, STARTER_BAG, true);
+        }
         uint8 cls = GetSheet(p).cls;
         std::vector<uint32> bar1, bar2;
         std::string welcome;
@@ -7636,7 +7645,10 @@ namespace Dnd
         p->UpdateMaxHealth();
         p->SetFullHealth();
         SaveSheet(p);
-        Log(p, "|cffffd100" + welcome + "|r");
+        if (CinemaHolds(p))
+            HoldForPrologue(p, "|cffffd100" + welcome + "|r");     // (the prologue plays first)
+        else
+            Log(p, "|cffffd100" + welcome + "|r");
         PushPendingChoices(p);
     }
 

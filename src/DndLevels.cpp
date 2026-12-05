@@ -599,6 +599,8 @@ namespace Dnd
 
     void PushPendingChoices(Player* p)
     {
+        if (CinemaHolds(p))
+            return;                          // the prologue first: AfterPrologue pushes them when it's over
         if (!SubracesOf(p->getRace()).empty() && SubraceOf(p).empty())
             Send(p, "LP^subrace");
         else if (ClassPending(p) > 0)

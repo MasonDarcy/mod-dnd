@@ -158,13 +158,16 @@ public:
 
     void OnPlayerFirstLogin(Player* p) override
     {
-        SetupNewCharacter(p);
-        QueueFirstLoginCinema(p);            // the campaign's prologue, if it has one (DndCinema.cpp)
+        SetupNewCharacter(p);                // (its welcome and choices wait for the prologue, queued at login)
     }
 
     void OnPlayerLogin(Player* p) override
     {
         LoadSheet(p);
+        // a new character: the campaign's prologue, if it has one (DndCinema.cpp). Queued here, not at first login -
+        // the core runs this hook first, and the choices pushed below must already wait for the scene
+        if (p->HasAtLoginFlag(AT_LOGIN_FIRST))
+            QueueFirstLoginCinema(p);
         LoadProgress(p);
         SyncXp(p);                           // XP a crash lost since the last save, where the clears were kept
         LoadTreatProgress(p);
