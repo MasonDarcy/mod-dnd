@@ -2331,6 +2331,100 @@ namespace
                 return t.empty();
             });
         });
+        // each damage type its own death: cold freezes it solid first, then it shatters into frosted chunks
+        add("gore.cold_freezes_then_shatters", [=](Script& s)
+        {
+            AddBot(s, wiz1);
+            AddMob(s, { 8.f, 0.f });
+            StartFight(s);
+            Act(s, [](Ctx& c) { Mob(c)->SetHealth(3); });
+            Rig(s, { 15, 15 }, 5);
+            Cast(s, SPELL_RAY_OF_FROST);
+            Expect(s, "frozen solid, still whole", [](Ctx& c)
+                { return !Mob(c)->IsAlive() && Mob(c)->HasAura(SPELL_LOOK_ICE_BLOCK) && Mob(c)->GetDisplayId() != DISPLAY_BONE_PILE; });
+            s.Wait(1200);
+            Expect(s, "shattered: frosted bones, frosted chunks about", [](Ctx& c)
+            {
+                std::list<Creature*> bits;
+                for (uint32 e : { NPC_GORE_MEAT1, NPC_GORE_MEAT2, NPC_GORE_BONES })
+                    Mob(c)->GetCreatureListWithEntryInGrid(bits, e, 15.f);
+                bits.remove_if([&c](Creature* b) { return !b->IsSummon() || b->ToTempSummon()->GetSummonerGUID() != Mob(c)->GetGUID(); });
+                return Mob(c)->GetDisplayId() == DISPLAY_BONE_PILE && !Mob(c)->HasAura(SPELL_LOOK_ICE_BLOCK) &&
+                    Mob(c)->HasAura(SPELL_LOOK_FROST) && bits.size() >= 5 &&
+                    std::all_of(bits.begin(), bits.end(), [](Creature* b) { return b->HasAura(SPELL_LOOK_FROST); });
+            });
+        });
+        // acid melts it: a puddle where it stood, a couple of bones in it, nothing flung
+        add("gore.acid_melts_into_a_puddle", [=](Script& s)
+        {
+            AddBot(s, { WIZ, 3 });
+            AddMob(s, { 8.f, 0.f });
+            StartFight(s);
+            Act(s, [](Ctx& c) { Mob(c)->SetHealth(3); });
+            Rig(s, { 1, 1 }, 5);
+            Cast(s, SPELL_ACID_SPLASH);
+            Expect(s, "dead", [](Ctx& c) { return !Mob(c)->IsAlive(); });
+            ExpectSaw(s, "melts into a hissing green puddle");
+            Expect(s, "melting, still whole", [](Ctx& c) { return Mob(c)->HasAura(SPELL_LOOK_MELTING); });
+            s.Wait(1700);
+            Expect(s, "a puddle, and the bones in it", [](Ctx& c)
+            {
+                std::list<Creature*> bits;
+                Mob(c)->GetCreatureListWithEntryInGrid(bits, NPC_GORE_BONES, 15.f);
+                bits.remove_if([&c](Creature* b) { return !b->IsSummon() || b->ToTempSummon()->GetSummonerGUID() != Mob(c)->GetGUID(); });
+                return Mob(c)->GetDisplayId() == DISPLAY_BONE_PILE && Mob(c)->HasAura(SPELL_LOOK_PUDDLE) &&
+                    !Mob(c)->HasAura(SPELL_LOOK_MELTING) && bits.size() == 2;
+            });
+        });
+        // force disintegrates it: dust, and no pieces at all
+        add("gore.force_disintegrates_to_dust", [=](Script& s)
+        {
+            AddBot(s, wiz1);
+            AddMob(s, { 8.f, 0.f });
+            StartFight(s);
+            Act(s, [](Ctx& c) { Mob(c)->SetHealth(3); });
+            Rig(s, {}, 3);
+            Cast(s, SPELL_MAGIC_MISSILE);
+            s.Wait(500);
+            Expect(s, "a heap of dust, nothing flung", [](Ctx& c)
+            {
+                std::list<Creature*> bits;
+                for (uint32 e : { NPC_GORE_MEAT1, NPC_GORE_MEAT2, NPC_GORE_BONES })
+                    Mob(c)->GetCreatureListWithEntryInGrid(bits, e, 15.f);
+                bits.remove_if([&c](Creature* b) { return !b->IsSummon() || b->ToTempSummon()->GetSummonerGUID() != Mob(c)->GetGUID(); });
+                return Mob(c)->GetDisplayId() == DISPLAY_BONE_PILE && Mob(c)->HasAura(SPELL_LOOK_DUST) && bits.empty();
+            });
+        });
+        // necrotic withers it: it shrivels, then it's bones - at its own size again (a respawn finds it whole)
+        add("gore.necrotic_withers_to_bones", [=](Script& s)
+        {
+            AddBot(s, wiz1);
+            AddMob(s, { 8.f, 0.f });
+            StartFight(s);
+            Act(s, [](Ctx& c) { c.v["scale"] = Mob(c)->GetObjectScale(); Mob(c)->SetHealth(3); });
+            Rig(s, { 15, 15 }, 5);
+            Cast(s, SPELL_CHILL_TOUCH);
+            Expect(s, "shrivelling", [](Ctx& c) { return Mob(c)->GetObjectScale() < c.v["scale"] - 0.01f; });
+            s.Wait(1500);
+            Expect(s, "dry bones, dark wisps, its own size", [](Ctx& c)
+            {
+                return Mob(c)->GetDisplayId() == DISPLAY_BONE_PILE && Mob(c)->HasAura(SPELL_LOOK_WISPS) &&
+                    std::fabs(Mob(c)->GetObjectScale() - c.v["scale"]) < 0.01f;
+            });
+        });
+        // psychic: its head bursts, and the body stays itself
+        add("gore.psychic_pops_the_head", [=](Script& s)
+        {
+            AddBot(s, { WIZ, 3 });
+            AddMob(s, { 8.f, 0.f });
+            StartFight(s);
+            Act(s, [](Ctx& c) { Mob(c)->SetHealth(3); });
+            Rig(s, { 1, 1 }, 5);
+            Cast(s, SPELL_MIND_SLIVER);
+            s.Wait(500);
+            ExpectSaw(s, "head bursts");
+            Expect(s, "dead, and still itself", [](Ctx& c) { return !Mob(c)->IsAlive() && Mob(c)->GetDisplayId() != DISPLAY_BONE_PILE; });
+        });
         // a weapon kill doesn't (the blood of a blow is all)
         add("gore.a_sword_kill_leaves_the_body", [=](Script& s)
         {

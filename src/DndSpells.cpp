@@ -8,6 +8,7 @@
  * hit resolves the dice.
  */
 #include "Dnd.h"
+#include <functional>
 
 #include "Creature.h"
 #include "GameObject.h"
@@ -4670,6 +4671,95 @@ namespace Dnd
         return it->second * md->Scale * di->scale * u->GetObjectScale();
     }
 
+    // how a creature dies to a spell, by the damage that killed it (the order of tools/gore_looks.py STYLES); -1: the plain
+    // burst of gore (a spell's weapon damage - Catapult's stone, Cloud of Daggers' blades)
+    enum DeathStyle : int { DEATH_GORE = -1, DEATH_FIRE, DEATH_SHOCK, DEATH_THUNDER, DEATH_FROST, DEATH_ACID, DEATH_POISON,
+        DEATH_FORCE, DEATH_WITHER, DEATH_RADIANT, DEATH_PSYCHIC };
+
+    static int DeathStyleOf(DmgType t)
+    {
+        switch (t)
+        {
+            case DMG_FIRE:      return DEATH_FIRE;
+            case DMG_LIGHTNING: return DEATH_SHOCK;
+            case DMG_THUNDER:   return DEATH_THUNDER;
+            case DMG_COLD:      return DEATH_FROST;
+            case DMG_ACID:      return DEATH_ACID;
+            case DMG_POISON:    return DEATH_POISON;
+            case DMG_FORCE:     return DEATH_FORCE;
+            case DMG_NECROTIC:  return DEATH_WITHER;
+            case DMG_RADIANT:   return DEATH_RADIANT;
+            case DMG_PSYCHIC:   return DEATH_PSYCHIC;
+            default:            return DEATH_GORE;
+        }
+    }
+
+    // the pieces, flung out on arcs from where it stood (or dropped beside it), each with what lingers on it
+    static void FlingPieces(Creature* cr, int n, float size, float reach, bool fly, bool dry, uint32 look, float fromZ)
+    {
+        static uint32 const flesh[] = { NPC_GORE_MEAT1, NPC_GORE_BONES, NPC_GORE_MEAT2, NPC_GORE_MEAT1, NPC_GORE_MEAT2,
+            NPC_GORE_BONES, NPC_GORE_MEAT1, NPC_GORE_MEAT2, NPC_GORE_BONES };
+        Position at = cr->GetPosition();
+        for (int i = 0; i < n; ++i)
+        {
+            float ang = frand(0.f, 2.f * float(M_PI)), dist = frand(1.f, 3.f) * (0.6f + size * 0.5f) * reach;
+            float x = at.GetPositionX() + dist * std::cos(ang), y = at.GetPositionY() + dist * std::sin(ang);
+            float z = cr->GetMap()->GetHeight(cr->GetPhaseMask(), x, y, at.GetPositionZ() + 3.f);
+            if (z <= INVALID_HEIGHT || std::fabs(z - at.GetPositionZ()) > 4.f)
+                z = at.GetPositionZ();
+            Position from = fly ? Position(at.GetPositionX(), at.GetPositionY(), at.GetPositionZ() + fromZ, ang) : Position(x, y, z, ang);
+            if (TempSummon* g = cr->GetMap()->SummonCreature(dry ? NPC_GORE_BONES : flesh[i % 9], from, nullptr, 45000, cr))   // (its pieces: summoned by it)
+            {
+                g->SetFaction(35);
+                g->SetReactState(REACT_PASSIVE);
+                g->SetObjectScale(g->GetObjectScale() * size);
+                if (look)
+                    g->AddAura(look, g);
+                if (fly)
+                    g->GetMotionMaster()->MoveJump(x, y, z, frand(6.f, 10.f) * std::max(1.f, reach), frand(5.f, 9.f));
+            }
+        }
+    }
+
+    // the moment it goes: the burst, the pieces, and what's left of the body (a heap of bones - still lootable - with what
+    // lingers on it; psychic leaves the body, headless in spirit)
+    static void FinishDeath(Player* p, Creature* cr, int style, int tier, float size, float height, float scale0, bool dry)
+    {
+        Position at = cr->GetPosition();
+        p->CastSpell(at.GetPositionX(), at.GetPositionY(), at.GetPositionZ() + (style == DEATH_PSYCHIC ? height * 0.85f : 0.f),
+            SPELL_VIS_DEATH_BASE + uint32(style) * 3 + uint32(tier), true);
+        cr->RemoveAurasDueToSpell(SPELL_LOOK_ICE_BLOCK);
+        cr->RemoveAurasDueToSpell(SPELL_LOOK_MELTING);
+        cr->SetObjectScale(scale0);              // (a swell or a shrink is over)
+        switch (style)
+        {
+            case DEATH_FIRE:    FlingPieces(cr, 3 + tier, size, 1.f, true, dry, SPELL_LOOK_SMOULDER, 0.8f); break;   // charred
+            case DEATH_SHOCK:   FlingPieces(cr, 3 + tier, size, 1.f, true, dry, SPELL_LOOK_SPARKS, 0.8f); break;
+            case DEATH_THUNDER: FlingPieces(cr, 5 + 2 * tier, size, 1.8f, true, dry, 0, 0.8f); break;                // far
+            case DEATH_FROST:   FlingPieces(cr, 4 + tier, size, 1.2f, true, dry, SPELL_LOOK_FROST, 0.8f); break;     // chunks
+            case DEATH_ACID:    FlingPieces(cr, 2, size, 0.4f, false, true, SPELL_LOOK_MELTING, 0.f); break;         // bones left
+            case DEATH_POISON:  FlingPieces(cr, 3 + tier, size, 1.f, true, dry, 0, 0.8f); break;
+            case DEATH_PSYCHIC: FlingPieces(cr, 2, size * 0.7f, 0.7f, true, dry, 0, height * 0.85f); break;
+            default: break;                      // (force, necrotic, radiant: nothing left to fling)
+        }
+        uint32 const linger[] = { SPELL_LOOK_SMOULDER, SPELL_LOOK_SPARKS, 0, SPELL_LOOK_FROST, SPELL_LOOK_PUDDLE, SPELL_LOOK_HAZE,
+            SPELL_LOOK_DUST, SPELL_LOOK_WISPS, SPELL_LOOK_EMBERS, 0 };
+        if (style == DEATH_PSYCHIC)
+            return;
+        ObjectGuid me = p->GetGUID(), body = cr->GetGUID();
+        uint32 look = linger[style];
+        p->m_Events.AddEventAtOffset([me, body, look]()
+        {
+            if (Player* pp = ObjectAccessor::FindPlayer(me))
+                if (Creature* c = ObjectAccessor::GetCreature(*pp, body); c && !c->IsAlive())
+                {
+                    c->SetDisplayId(DISPLAY_BONE_PILE);
+                    if (look)
+                        c->AddAura(look, c);
+                }
+        }, Milliseconds(200));
+    }
+
     void SpellKillGore(DamageCtx const& d)
     {
         Creature* cr = d.victim ? d.victim->ToCreature() : nullptr;
@@ -4684,47 +4774,79 @@ namespace Dnd
         // as big as the creature (its model's height): a kobold pops, an ogre blows apart - the looks come in three sizes
         float height = ModelHeight(cr);          // (a kobold 1.2 m, a man 2.1, a wolf 1.7, an ogre 2.9)
         int tier = height < 1.5f ? 0 : (height < 2.5f ? 1 : 2);
-        uint32 const sizeOffset[3] = { 6, 12, 0 };
         float const sizeScale[3] = { 0.45f, 0.7f, 1.f };
-        uint32 off = sizeOffset[tier];
         float size = sizeScale[tier];
-        Position at = cr->GetPosition();
-        p->CastSpell(at.GetPositionX(), at.GetPositionY(), at.GetPositionZ(),
-            (dry ? SPELL_VIS_BONE_BURST : SPELL_VIS_GORE_BURST) + off, true);
-        uint32 mark = d.type == DMG_FIRE ? SPELL_VIS_GORE_FIRE : (d.type == DMG_LIGHTNING || d.type == DMG_THUNDER) ?
-            SPELL_VIS_GORE_SHOCK : d.type == DMG_COLD ? SPELL_VIS_GORE_FROST : (d.type == DMG_ACID || d.type == DMG_POISON) ?
-            SPELL_VIS_GORE_ACID : 0;
-        if (mark)
-            p->CastSpell(at.GetPositionX(), at.GetPositionY(), at.GetPositionZ(), mark + off, true);
-        Narrate(p, cr, Acore::StringFormat("   {} bursts apart in {}!", Who(cr), dry ? "a shower of bones" :
-            d.type == DMG_COLD ? "a spray of frozen gore" : d.type == DMG_FIRE ? "a spray of burning gore" : "a spray of gore"));
-        // the pieces, flung out on arcs from where it stood (fewer, smaller and nearer from a small one)
-        static uint32 const flesh[] = { NPC_GORE_MEAT1, NPC_GORE_BONES, NPC_GORE_MEAT2, NPC_GORE_MEAT1, NPC_GORE_MEAT2 };
-        int pieces = 3 + tier;
-        for (int i = 0; i < pieces; ++i)
+        int style = DeathStyleOf(d.type);
+        if (style == DEATH_GORE)
         {
-            float ang = frand(0.f, 2.f * float(M_PI)), dist = frand(1.f, 3.f) * (0.6f + size * 0.5f);
-            float x = at.GetPositionX() + dist * std::cos(ang), y = at.GetPositionY() + dist * std::sin(ang);
-            float z = cr->GetMap()->GetHeight(cr->GetPhaseMask(), x, y, at.GetPositionZ() + 3.f);
-            if (z <= INVALID_HEIGHT || std::fabs(z - at.GetPositionZ()) > 4.f)
-                z = at.GetPositionZ();
-            Position from(at.GetPositionX(), at.GetPositionY(), at.GetPositionZ() + 0.8f, ang);
-            if (TempSummon* g = cr->GetMap()->SummonCreature(dry ? NPC_GORE_BONES : flesh[i], from, nullptr, 45000, cr))   // (its pieces: summoned by it)
+            // a spell's weapon damage: the plain burst of gore (make_patch.py's, in its own three sizes)
+            uint32 const sizeOffset[3] = { 6, 12, 0 };
+            Position at = cr->GetPosition();
+            p->CastSpell(at.GetPositionX(), at.GetPositionY(), at.GetPositionZ(),
+                (dry ? SPELL_VIS_BONE_BURST : SPELL_VIS_GORE_BURST) + sizeOffset[tier], true);
+            Narrate(p, cr, Acore::StringFormat("   {} bursts apart in {}!", Who(cr), dry ? "a shower of bones" : "a spray of gore"));
+            FlingPieces(cr, 3 + tier, size, 1.f, true, dry, 0, 0.8f);
+            ObjectGuid me = p->GetGUID(), body = cr->GetGUID();
+            p->m_Events.AddEventAtOffset([me, body]()
             {
-                g->SetFaction(35);
-                g->SetReactState(REACT_PASSIVE);
-                g->SetObjectScale(g->GetObjectScale() * size);
-                g->GetMotionMaster()->MoveJump(x, y, z, frand(6.f, 10.f), frand(5.f, 9.f));
-            }
+                if (Player* pp = ObjectAccessor::FindPlayer(me))
+                    if (Creature* c = ObjectAccessor::GetCreature(*pp, body); c && !c->IsAlive())
+                        c->SetDisplayId(DISPLAY_BONE_PILE);
+            }, Milliseconds(200));
+            return;
         }
-        // the body: a heap of bones, once the burst hides the change
+        static char const* const said[] = {
+            "   {} is burned to a charred, smoking skeleton!",
+            "   {} is fried where it stands - a smoking skeleton crackles in the scorch!",
+            "   {} is blown apart by the thunder!",
+            "   {} freezes solid - and shatters!",
+            "   {} melts into a hissing green puddle!",
+            "   {} swells, and bursts in a cloud of green!",
+            "   {} is disintegrated - nothing left but a heap of grey dust!",
+            "   {} withers to a husk of dry bones!",
+            "   {} is burned to ash in a pillar of light!",
+            "   {}'s head bursts!" };
+        Narrate(p, cr, Acore::StringFormat(said[style], Who(cr)));
+        // the lead-in, where it has one: frozen, then shattered; crackling, then fried; melting, then a puddle; swelling,
+        // then popped; shrivelling, then bones
+        float scale0 = cr->GetObjectScale();
         ObjectGuid me = p->GetGUID(), body = cr->GetGUID();
-        p->m_Events.AddEventAtOffset([me, body]()
+        auto later = [me, body](uint32 ms, std::function<void(Player*, Creature*)> fn)
         {
             if (Player* pp = ObjectAccessor::FindPlayer(me))
-                if (Creature* c = ObjectAccessor::GetCreature(*pp, body); c && !c->IsAlive())
-                    c->SetDisplayId(DISPLAY_BONE_PILE);
-        }, Milliseconds(200));
+                pp->m_Events.AddEventAtOffset([me, body, fn]()
+                {
+                    if (Player* q = ObjectAccessor::FindPlayer(me))
+                        if (Creature* c = ObjectAccessor::GetCreature(*q, body); c && !c->IsAlive() && c->IsInWorld())
+                            fn(q, c);
+                }, Milliseconds(ms));
+        };
+        uint32 wait = 0;
+        switch (style)
+        {
+            case DEATH_FROST:  cr->AddAura(SPELL_LOOK_ICE_BLOCK, cr); wait = 1200; break;
+            case DEATH_SHOCK:  cr->AddAura(SPELL_LOOK_SPARKS, cr); wait = 500; break;
+            case DEATH_ACID:   cr->AddAura(SPELL_LOOK_MELTING, cr); wait = 1300; break;
+            case DEATH_POISON:                   // it swells
+                for (int k = 1; k <= 4; ++k)
+                    later(k * 120, [scale0, k](Player*, Creature* c) { c->SetObjectScale(scale0 * (1.f + 0.09f * k)); });
+                wait = 600;
+                break;
+            case DEATH_WITHER:                   // it shrivels
+                cr->AddAura(SPELL_LOOK_WISPS, cr);
+                for (int k = 1; k <= 5; ++k)
+                    later(k * 200, [scale0, k](Player*, Creature* c) { c->SetObjectScale(scale0 * (1.f - 0.07f * k)); });
+                wait = 1200;
+                break;
+            default: break;
+        }
+        if (!wait)
+        {
+            FinishDeath(p, cr, style, tier, size, height, scale0, dry);
+            return;
+        }
+        later(wait, [style, tier, size, height, scale0, dry](Player* q, Creature* c)
+            { FinishDeath(q, c, style, tier, size, height, scale0, dry); });
     }
 
     Area Lasting(Encounter const& e, uint32 spell, Position const& pos, float radius, ObjectGuid owner, int rounds)

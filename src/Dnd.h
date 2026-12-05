@@ -182,6 +182,17 @@ namespace Dnd
         SPELL_VIS_BOLT_HIT      = 201615,   // looks only: the blast on each creature the beam catches
         SPELL_VIS_TIDAL_CREST   = 201616,   // looks only: a crest of Tidal Wave's wall, either side of the main wave
         SPELL_VIS_GUARDIAN_SMITE = 201617,  // looks only: a spirit guardian strikes a creature among them
+        SPELL_VIS_DEATH_BASE    = 201800,   // looks only: a death by damage type (tools/gore_looks.py) - + style * 3 + size
+        SPELL_LOOK_SMOULDER     = 201840,   // looks only, auras on the remains (gore_looks.py): embers and smoke,
+        SPELL_LOOK_SPARKS       = 201841,   //   crackling, smoking
+        SPELL_LOOK_ICE_BLOCK    = 201842,   //   frozen solid (before it shatters)
+        SPELL_LOOK_FROST        = 201843,   //   rimed with frost
+        SPELL_LOOK_MELTING      = 201844,   //   bubbling, dripping (before it's a puddle)
+        SPELL_LOOK_PUDDLE       = 201845,   //   a hissing green puddle
+        SPELL_LOOK_HAZE         = 201846,   //   a green haze
+        SPELL_LOOK_DUST         = 201847,   //   grey dust drifting off
+        SPELL_LOOK_WISPS        = 201848,   //   dark wisps
+        SPELL_LOOK_EMBERS       = 201849,   //   a last holy glow
         SPELL_VIS_EB_BEAM       = 201640,   // looks only: Eldritch Blast's second beam (Volley; tools/spell_looks.py)
         SPELL_VIS_GORE_BURST    = 201618,   // looks only: a creature killed by a spell bursts apart (SpellKillGore)
         SPELL_VIS_BONE_BURST    = 201619,   // looks only: the same for the undead - a shower of bones
