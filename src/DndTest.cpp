@@ -2285,6 +2285,51 @@ namespace
                 return bits.size() == 3 && std::all_of(bits.begin(), bits.end(), [](Creature* b) { return b->GetObjectScale() < 0.8f; });
             });
         });
+        // an area catches what its body puts inside the circle drawn on the ground, and nothing past it - the core's own
+        // reach (combat reach, 1.5 m past the edge) doesn't count. Fireball: 6 m round the point
+        add("spells3.an_area_catches_what_its_circle_touches", [=](Script& s)
+        {
+            AddBot(s, { WIZ, 5 });
+            for (float y : { 0.f, 7.4f, -6.f })            // the centre; past the edge by more than a body; just inside
+            {
+                MobOpt m{ 14.f, y };
+                m.st.speed = 0.f;
+                AddMob(s, m);
+            }
+            StartFight(s);
+            Rig(s, {}, 1);
+            CastAt(s, SPELL_FIREBALL, 14.f, 0.f);
+            ExpectCastOk(s);
+            ExpectDrop(s, 8, 0, "at the centre: 8d6, all 1s");
+            ExpectDrop(s, 8, 2, "6 m off: its body is in the circle");
+            ExpectDrop(s, 0, 1, "7.4 m off: past the circle, untouched (the core's reach would have caught it)");
+        });
+        // Hunger of Hadar: tentacles writhe in the dark while it lasts, and go with it
+        add("spells3.hunger_of_hadar_tentacles_come_and_go", [=](Script& s)
+        {
+            AddBot(s, { LOCK, 5 });
+            MobOpt stuck{ 14.f, 0.f };
+            stuck.st.speed = 0.f;
+            AddMob(s, stuck);
+            StartFight(s);
+            CastAt(s, SPELL_HUNGER_OF_HADAR, 14.f, 0.f);
+            ExpectCastOk(s);
+            s.Wait(600);
+            Expect(s, "five tentacles in the dark", [](Ctx& c)
+            {
+                std::list<Creature*> t;
+                Mob(c)->GetCreatureListWithEntryInGrid(t, NPC_HADAR_TENTACLE, 8.f);
+                return t.size() == 5;
+            });
+            Act(s, [](Ctx& c) { EndConcentration(Bot(c), " - a test"); });
+            s.Wait(1200);
+            Expect(s, "and none once it ends", [](Ctx& c)
+            {
+                std::list<Creature*> t;
+                Mob(c)->GetCreatureListWithEntryInGrid(t, NPC_HADAR_TENTACLE, 8.f);
+                return t.empty();
+            });
+        });
         // a weapon kill doesn't (the blood of a blow is all)
         add("gore.a_sword_kill_leaves_the_body", [=](Script& s)
         {
@@ -2415,7 +2460,9 @@ namespace
             {
                 CheckEq(c, GetSheet(Bot(c)).slotsUsed[2], 1, "a 2nd-level slot");
                 CheckEq(c, GetSheet(Bot(c)).slotsUsed[1], 0, "no 1st-level slot");
-                CheckEq(c, SlotToSpend(Bot(c), SPELL_MAGIC_MISSILE, 1), 1, "the pick is used up");
+                CheckEq(c, SlotToSpend(Bot(c), SPELL_MAGIC_MISSILE, 1), 0, "the darts to come cost no slot");
+                BotC(c)->dartsLeft = 0;      // (sent)
+                CheckEq(c, SlotToSpend(Bot(c), SPELL_MAGIC_MISSILE, 1), 1, "the pick is used up: the next cast is 1st level");
             });
         });
         // a level 5 wizard has no 4th-level slots: Fireball goes off as it is (8d6, all 1s)
@@ -2440,7 +2487,14 @@ namespace
             Act(s, [](Ctx& c) { ArmUpcast(Bot(c), SPELL_SCORCHING_RAY, 3); });
             Cast(s, SPELL_SCORCHING_RAY);
             ExpectCastOk(s);
-            ExpectDrop(s, 16, 0, "four rays x 2d6 (4)");
+            ExpectDrop(s, 4, 0, "the first of the rays: 2d6 (4)");
+            ExpectEq(s, "four rays: three to come", [](Ctx& c) { return BotC(c)->dartsLeft; }, 3);
+            for (int k = 2; k <= 4; ++k)
+            {
+                Cast(s, SPELL_SCORCHING_RAY);
+                ExpectCastOk(s);
+                ExpectDrop(s, 4, 0, "the next ray, free");
+            }
             ExpectEq(s, "a 3rd-level slot", [](Ctx& c) { return GetSheet(Bot(c)).slotsUsed[3]; }, 1);
         });
         // Hold Person with a 3rd-level slot takes a second person, within 9 m of the first (both fail on a 1)
@@ -2536,17 +2590,17 @@ namespace
             AddMob(s, { 3.f, 0.f });
             StartFight(s);
             Rig(s, { 1, 1 }, 3);
-            Cast(s, SPELL_BURNING_HANDS);
+            CastAt(s, SPELL_BURNING_HANDS, 3.f, 0.f);
             ExpectCastOk(s);
             ExpectDrop(s, 9, 0, "failed DEX save: 3d6 (3+3+3)");
             NextTurn(s);
             Rig(s, { 20, 20 }, 3);
-            Cast(s, SPELL_BURNING_HANDS);
+            CastAt(s, SPELL_BURNING_HANDS, 3.f, 0.f);
             ExpectDrop(s, 4, 0, "made the save: 9 halved");
             ExpectEq(s, "both 1st-level slots used", [](Ctx& c) { return GetSheet(Bot(c)).slotsUsed[1]; }, 2);
             NextTurn(s);
             Rig(s, { 1, 1 }, 3);
-            Cast(s, SPELL_BURNING_HANDS);
+            CastAt(s, SPELL_BURNING_HANDS, 3.f, 0.f);
             ExpectRefused(s, "No level 1 spell slots left");
             ExpectDrop(s, 0);
         });
@@ -2590,13 +2644,13 @@ namespace
         {
             AddBot(s, wiz1);
             AddMob(s, { 6.f, 0.f });
-            AddMob(s, { 6.f, 4.f });
+            AddMob(s, { 6.f, 3.2f });
             AddMob(s, { 6.f, -8.f });
             StartFight(s);
             Rig(s, { 15, 15, 2, 1, 1, 2, 2, 1, 1, 2, 2 });
             Cast(s, SPELL_ICE_KNIFE);
             ExpectCastOk(s);
-            ExpectDrop(s, 4, 1, "4 m from the target: caught, failed save 2d6 (4)");
+            ExpectDrop(s, 4, 1, "3.2 m from the target, its body in the 3 m circle: caught, failed save 2d6 (4)");
             ExpectDrop(s, 0, 2, "8 m off: untouched");
         });
         add("wizard.mage_armor", [=](Script& s)
@@ -2650,8 +2704,50 @@ namespace
             Rig(s, { 15, 15, 2, 2, 15, 15, 2, 2, 15, 15, 2, 2 });
             Cast(s, SPELL_SCORCHING_RAY);
             ExpectCastOk(s);
-            ExpectDrop(s, 12, 0, "three rays x 2d6 (4)");
-            ExpectEq(s, "2nd-level slot used", [](Ctx& c) { return GetSheet(Bot(c)).slotsUsed[2]; }, 1);
+            ExpectDrop(s, 4, 0, "in a fight one ray a cast: 2d6 (4)");
+            ExpectEq(s, "two rays to come", [](Ctx& c) { return BotC(c)->dartsLeft; }, 2);
+            Cast(s, SPELL_SCORCHING_RAY);
+            ExpectCastOk(s);
+            ExpectDrop(s, 4, 0, "the second, free");
+            Cast(s, SPELL_SCORCHING_RAY);
+            ExpectCastOk(s);
+            ExpectDrop(s, 4, 0, "the third");
+            ExpectEq(s, "2nd-level slot used, once", [](Ctx& c) { return GetSheet(Bot(c)).slotsUsed[2]; }, 1);
+            Cast(s, SPELL_SCORCHING_RAY);
+            Expect(s, "a fourth cast needs an Action again: refused", [](Ctx& c) { return int(c.v["cast"]) != SPELL_CAST_OK; });
+        });
+        // the rays split however the caster likes, each its own attack: one at the first creature, two at the second
+        add("wizard.scorching_ray_splits_its_rays", [=](Script& s)
+        {
+            AddBot(s, { WIZ, 3 });
+            AddMob(s, { 8.f, 0.f, Stats(HUMANOID, 10, 200) });
+            AddMob(s, { 8.f, 4.f, Stats(HUMANOID, 10, 200) });
+            StartFight(s);
+            Rig(s, { 15, 15, 2, 2, 15, 15, 2, 2, 15, 15, 2, 2 });
+            Cast(s, SPELL_SCORCHING_RAY, 0);
+            ExpectDrop(s, 4, 0, "ray 1 at the first creature");
+            ExpectDrop(s, 0, 1, "nothing at the second");
+            Cast(s, SPELL_SCORCHING_RAY, 1);
+            ExpectCastOk(s);
+            ExpectDrop(s, 4, 1, "ray 2 at the second");
+            ExpectDrop(s, 0, 0, "nothing more at the first");
+            Cast(s, SPELL_SCORCHING_RAY, 1);
+            ExpectDrop(s, 4, 1, "ray 3 at the second too");
+            ExpectEq(s, "one slot", [](Ctx& c) { return GetSheet(Bot(c)).slotsUsed[2]; }, 1);
+        });
+        // a volley under way and something else done (a jump, a bonus action): the rest fly first, at the last one's target
+        add("wizard.magic_missile_another_action_sends_the_rest", [=](Script& s)
+        {
+            AddBot(s, wiz1);
+            AddMob(s, { 8.f, 0.f, Stats(HUMANOID, 30) });
+            StartFight(s);
+            Rig(s, {}, 2);
+            Cast(s, SPELL_MAGIC_MISSILE);
+            ExpectDrop(s, 3, 0, "the first dart");
+            CastAt(s, SPELL_JUMP, 0.f, 3.f);
+            ExpectCastOk(s);
+            ExpectDrop(s, 6, 0, "the jump sends the other two first: 3 each");
+            ExpectEq(s, "none left", [](Ctx& c) { return BotC(c)->dartsLeft; }, 0);
         });
         add("wizard.misty_step", [=](Script& s)
         {
@@ -2753,7 +2849,7 @@ namespace
             AddMob(s, { 8.f, 6.f });
             StartFight(s);
             Rig(s, {}, 1);
-            Cast(s, SPELL_LIGHTNING_BOLT);
+            CastAt(s, SPELL_LIGHTNING_BOLT, 8.f, 0.f);
             ExpectCastOk(s);
             ExpectDrop(s, 8, 0, "on the line: 8d6 all 1s");
             ExpectDrop(s, 0, 1, "6 m off the line: untouched");
@@ -7075,7 +7171,27 @@ namespace
             StartFight(s);
             Rig(s, { 15, 15, 4, 15, 15, 4 }, 4);
             Cast(s, SPELL_ELDRITCH_BLAST);
-            ExpectDrop(s, 14, 0, "two beams of 4 + CHA 3");
+            ExpectDrop(s, 7, 0, "in a fight one beam a cast: 4 + CHA 3");
+            ExpectEq(s, "one beam to come", [](Ctx& c) { return BotC(c)->dartsLeft; }, 1);
+            Cast(s, SPELL_ELDRITCH_BLAST);
+            ExpectCastOk(s);
+            ExpectDrop(s, 7, 0, "the second beam, free: 4 + CHA 3");
+            Expect(s, "one Action for both", [](Ctx& c) { return BotC(c)->actionUsed && BotC(c)->dartsLeft == 0; });
+        });
+        // the beams split: one at each creature
+        add("warlock.eldritch_blast_splits_its_beams", [=](Script& s)
+        {
+            AddBot(s, lockAt(5, "Fiend", { "inv:Agonizing Blast", "inv:Armor of Shadows", "inv:Fiendish Vigour", "pact:Tome" }));
+            AddMob(s, distant8);
+            AddMob(s, { 8.f, 4.f, Stats(HUMANOID, 10, 200) });
+            StartFight(s);
+            Rig(s, { 15, 15, 4, 15, 15, 4 }, 4);
+            Cast(s, SPELL_ELDRITCH_BLAST, 0);
+            ExpectDrop(s, 7, 0, "beam 1 at the first");
+            Cast(s, SPELL_ELDRITCH_BLAST, 1);
+            ExpectCastOk(s);
+            ExpectDrop(s, 7, 1, "beam 2 at the second");
+            ExpectDrop(s, 0, 0, "nothing more at the first");
         });
         add("warlock.pact_slots_come_back_on_a_short_rest", [=](Script& s)
         {
@@ -7632,13 +7748,40 @@ namespace
             s.Wait(500);
             ExpectSaw(s, "blurred: disadvantage");
         });
+        // lines and cones are laid toward a spot on the ground, not shot at a creature: aimed at empty ground off to the
+        // side, the bolt goes that way (the creature it once needed as a target is missed), and the caster turns to it
+        add("wizard.lightning_bolt_aimed_at_the_ground", [=](Script& s)
+        {
+            AddBot(s, { WIZ, 5 });
+            AddMob(s, { 8.f, 0.f });
+            AddMob(s, { 0.f, 12.f });
+            StartFight(s);
+            Rig(s, {}, 1);
+            CastAt(s, SPELL_LIGHTNING_BOLT, 0.f, 5.f);
+            ExpectCastOk(s);
+            ExpectDrop(s, 8, 1, "12 m along the line it was laid on: 8d6 all 1s");
+            ExpectDrop(s, 0, 0, "the one ahead, off the line: untouched");
+        });
+        // a cone aimed to the side catches what's there, not what the caster faced
+        add("wizard.burning_hands_aimed_to_the_side", [=](Script& s)
+        {
+            AddBot(s, { WIZ, 1 });
+            AddMob(s, { 3.f, 0.f });
+            AddMob(s, { 0.f, -3.f });
+            StartFight(s);
+            Rig(s, { 1, 1 }, 3);
+            CastAt(s, SPELL_BURNING_HANDS, 0.f, -4.f);
+            ExpectCastOk(s);
+            ExpectDrop(s, 9, 1, "in the cone laid to the side: 3d6 (9)");
+            ExpectDrop(s, 0, 0, "the one ahead: outside its 60 degrees");
+        });
         add("spells.fear_cone", [=](Script& s)
         {
             AddBot(s, { WIZ, 5 });
             AddMob(s, { 4.f, 0.f });                              // in front: in the cone
             StartFight(s);
             Rig(s, { 1, 1 }, 1);
-            Cast(s, SPELL_FEAR, -1);
+            CastAt(s, SPELL_FEAR, 4.f, 0.f);
             Expect(s, "terrified", [](Ctx& c) { return MobC(c)->afraid; });
             Act(s, [](Ctx& c) { sMsgs.clear(); CreatureAttack(Mob(c), Bot(c), false, false); });
             s.Wait(500);
@@ -7949,7 +8092,7 @@ namespace
             AddMob(s, stuckAt(3.5f, 0.8f));
             StartFight(s);
             Rig(s, {}, 1);
-            Cast(s, SPELL_COLOR_SPRAY, -1);
+            CastAt(s, SPELL_COLOR_SPRAY, 3.f, 0.f);
             ExpectCastOk(s);
             Expect(s, "6d10 (6): the 5 HP one is blinded, the 300 HP one isn't", [](Ctx& c)
             {

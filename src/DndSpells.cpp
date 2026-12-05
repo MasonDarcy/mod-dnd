@@ -1246,7 +1246,7 @@ namespace Dnd
             for (Combatant const& c : e->order)
                 if (!c.gone && c.alive && !c.player)
                     if (Unit* u = e->GetUnit(c))
-                        if (u->IsAlive() && u->GetExactDist(p) <= r + AreaEdge(u))
+                        if (u->IsAlive() && InArea(u, p->GetPosition(), r))
                             out.push_back(u);
         return out;
     }
@@ -3225,7 +3225,7 @@ namespace Dnd
         if (Encounter* e = EncounterOf(caster->GetGUID()))
             for (Combatant const& o : e->order)
                 if (o.player != mine && !o.gone && o.alive && !o.downed && o.banishedBy.IsEmpty())
-                    if (Unit* u = e->GetUnit(o); u && u->IsAlive() && u->GetExactDist2d(&at) <= r + AreaEdge(u))
+                    if (Unit* u = e->GetUnit(o); u && u->IsAlive() && InArea(u, at, r))
                         out.push_back(u);
         return out;
     }
@@ -3284,19 +3284,71 @@ namespace Dnd
         return tc && !tc->alive && !tc->gone;
     }
 
-    // ---------------------------------------------------------------- Magic Missile, a dart at a time
-    // what each cast in flight carries (its missile lands after the cast's bookkeeping): how many darts, and which number
-    // the first of them is (the first of the spell gets Empowered Evocation's bonus)
-    struct DartShot { int n = 0; int first = 1; };
-    static std::map<ObjectGuid, std::deque<DartShot>> sDartsInFlight;
+    // ---------------------------------------------------------------- lines and cones, laid toward a spot
+    // the creatures in a cone from the caster: within its reach (the body touching it, as every area) and inside its 60
+    // degrees about the direction it's aimed (the rangefinder's template)
+    static std::vector<Unit*> InCone(Player* p, float ang, float r)
+    {
+        std::vector<Unit*> out;
+        if (Encounter* e = EncounterOf(p->GetGUID()))
+            for (Combatant const& c : e->order)
+                if (!c.gone && c.alive && !c.player)
+                    if (Unit* u = e->GetUnit(c); u && u->IsAlive() && InArea(u, p->GetPosition(), r))
+                    {
+                        float d = Position::NormalizeOrientation(p->GetAngle(u) - ang + float(M_PI)) - float(M_PI);
+                        if (std::fabs(d) <= float(M_PI) / 6.f || p->GetExactDist2d(u) <= AreaEdge(u))
+                            out.push_back(u);
+                    }
+        return out;
+    }
 
-    static int DartsOf(Player* p) { return 2 + CastLevel(p, SPELL_MAGIC_MISSILE, 1); }
+    static void LightningLine(Player* p, float ang, SpellInfo const* spell, Unit* target);
+
+    // ---------------------------------------------------------------- Magic Missile and Scorching Ray, a dart (a ray) at a time
+    // In a fight, on your turn, each cast sends one: the first pays (Action, slot), each recast that turn is one more, free,
+    // at any target - BG3's split, one click at a time. End Turn, or any other action, sends what's left at the last one's
+    // target. Out of a fight, or from a scroll or wand, they all go at once.
+    // What each cast in flight carries (its missile lands after the cast's bookkeeping): how many, and which number the first
+    // of them is (the first of the spell gets Empowered Evocation's bonus)
+    struct DartShot { int n = 0; int first = 1; };
+    static std::map<std::pair<ObjectGuid, uint32>, std::deque<DartShot>> sDartsInFlight;
+
+    static bool IsVolley(uint32 id) { return id == SPELL_MAGIC_MISSILE || id == SPELL_SCORCHING_RAY || id == SPELL_ELDRITCH_BLAST; }
+
+    // three darts (one more a slot level above 1st); three rays (one more a slot level above 2nd); a beam per cantrip die
+    static int VolleyOf(Player* p, uint32 id)
+    {
+        if (id == SPELL_ELDRITCH_BLAST)
+            return CantripDice(p);
+        return id == SPELL_SCORCHING_RAY ? 1 + CastLevel(p, id, 2) : 2 + CastLevel(p, SPELL_MAGIC_MISSILE, 1);
+    }
+
+    // a free one: the volley under way this turn is this spell's
+    static bool FreeVolley(Player* p, uint32 id, bool fromItem)
+    {
+        Combatant* me = CombatantOf(p->GetGUID());
+        return !fromItem && me && me->dartsLeft > 0 && me->dartSpell == id && IsTurnOf(p);
+    }
 
     static void FireDarts(Player* p, Unit* target, SpellInfo const* spell, int n, int first, int total)
     {
+        bool rays = spell->Id == SPELL_SCORCHING_RAY;
         for (int i = 0; i < n && target->IsAlive(); ++i)
         {
             int no = first + i;
+            if (spell->Id == SPELL_ELDRITCH_BLAST)   // each beam its own attack; Agonizing Blast adds CHA, Searing Blast 2 more
+            {
+                int bonus = (HasInvocation(p, "Agonizing Blast") ? AbilityMod(p, CHA) : 0) + (HasInvocation(p, "Searing Blast") ? 2 : 0);
+                AttackRoll(p, target, total > 1 ? Acore::StringFormat("Eldritch Blast ({} of {})", no, total) : "Eldritch Blast",
+                    SpellAttackBonus(p), Dice{ 1, 10, bonus }, DMG_FORCE, spell, false, false);
+                continue;
+            }
+            if (rays)                            // each ray its own spell attack, 2d6 Fire
+            {
+                AttackRoll(p, target, Acore::StringFormat("Scorching Ray ({} of {})", no, total), SpellAttackBonus(p),
+                    Dice{ 2, 6, no == 1 ? EvocationBonus(p) : 0 }, DMG_FIRE, spell, false, false);
+                continue;
+            }
             std::string detail;
             int dmg = Dice{ 1, 4, 1 + (no == 1 ? EvocationBonus(p) : 0) }.Roll(false, detail);
             Narrate(p, target, Acore::StringFormat("   dart {} of {} -> {}: {} = |cffffffff{}|r Force", no, total, Who(target),
@@ -3311,12 +3363,12 @@ namespace Dnd
         }
     }
 
-    // before the cast's effects: one dart (in a fight, on your turn, cast from memory) or all of them. True if it's a free one
-    static bool TakeDart(Player* p, Unit* target, bool fromItem, int& looks)
+    // before the cast's effects: one (in a fight, on your turn, cast from memory) or all of them. True if it's a free one
+    static bool TakeDart(Player* p, uint32 id, Unit* target, bool fromItem, int& looks)
     {
         Combatant* me = CombatantOf(p->GetGUID());
-        int total = DartsOf(p);
-        auto& q = sDartsInFlight[p->GetGUID()];
+        int total = VolleyOf(p, id);
+        auto& q = sDartsInFlight[{ p->GetGUID(), id }];
         if (fromItem || !me || !IsTurnOf(p))
         {
             q.push_back({ total, 1 });
@@ -3324,13 +3376,14 @@ namespace Dnd
             return false;
         }
         looks = 0;
-        bool free = me->dartsLeft > 0;
+        bool free = FreeVolley(p, id, fromItem);
         if (free)
             q.push_back({ 1, total - me->dartsLeft-- + 1 });
         else
         {
             q.push_back({ 1, 1 });
             me->dartsLeft = total - 1;
+            me->dartSpell = id;
         }
         if (target)
             me->dartAt = target->GetGUID();
@@ -3342,20 +3395,72 @@ namespace Dnd
         Combatant* me = p ? CombatantOf(p->GetGUID()) : nullptr;
         if (!me || me->dartsLeft <= 0)
             return;
-        int n = me->dartsLeft, total = DartsOf(p);
+        uint32 id = me->dartSpell ? me->dartSpell : SPELL_MAGIC_MISSILE;
+        bool rays = id == SPELL_SCORCHING_RAY;
+        int n = me->dartsLeft, total = VolleyOf(p, id);
         me->dartsLeft = 0;
         Unit* t = ObjectAccessor::GetUnit(*p, me->dartAt);
-        SpellInfo const* si = sSpellMgr->GetSpellInfo(SPELL_MAGIC_MISSILE);
+        SpellInfo const* si = sSpellMgr->GetSpellInfo(id);
+        char const* what = id == SPELL_ELDRITCH_BLAST ? (n == 1 ? "beam" : "beams") : rays ? (n == 1 ? "ray" : "rays") :
+            (n == 1 ? "dart" : "darts");
         if (!t || !t->IsAlive() || !CombatantOf(t->GetGUID()) || !si)
         {
-            Narrate(p, nullptr, Acore::StringFormat("{}'s last {} dart{} fade{} - nothing left to strike.", Who(p), n,
-                n == 1 ? "" : "s", n == 1 ? "s" : ""));
+            Narrate(p, nullptr, Acore::StringFormat("{}'s last {} {} fade{} - nothing left to strike.", Who(p), n, what,
+                n == 1 ? "s" : ""));
+            PushEconomy(p);
             return;
         }
-        Narrate(p, t, Acore::StringFormat("{}'s last {} dart{} fly at {}.", Who(p), n, n == 1 ? "" : "s", Who(t)));
+        Narrate(p, t, Acore::StringFormat("{}'s last {} {} fly at {}.", Who(p), n, what, Who(t)));
         for (int k = 0; k < n; ++k)
-            p->CastSpell(t, SPELL_VIS_DART, true);
+            p->m_Events.AddEventAtOffset([p, g = t->GetGUID(), look = rays ? SPELL_VIS_RAY : id == SPELL_ELDRITCH_BLAST ?
+                SPELL_VIS_EB_BEAM : SPELL_VIS_DART]()
+            {
+                if (Unit* u = ObjectAccessor::GetUnit(*p, g))
+                    p->CastSpell(u, look, true);
+            }, Milliseconds(k * 170 + 1));
         FireDarts(p, t, si, n, total - n + 1, total);
+        PushEconomy(p);
+    }
+
+    // Lightning Bolt: a 30 m line 1.5 m wide (5e's 100 by 5 feet) from the caster, the way it's aimed: everything whose
+    // body touches it saves (the rangefinder draws the same strip)
+    static void LightningLine(Player* p, float ang, SpellInfo const* spell, Unit* target)
+    {
+        float sx = p->GetPositionX(), sy = p->GetPositionY();
+        std::vector<Unit*> caught;
+        if (Encounter* e = EncounterOf(p->GetGUID()))
+        {
+            for (Combatant const& c : e->order)
+                if (!c.gone && c.alive && !c.player)
+                    if (Unit* u = e->GetUnit(c))
+                    {
+                        float dx = u->GetPositionX() - sx, dy = u->GetPositionY() - sy;
+                        float along = dx * std::cos(ang) + dy * std::sin(ang);
+                        float off = std::fabs(-dx * std::sin(ang) + dy * std::cos(ang));
+                        if (u->IsAlive() && along >= -AreaEdge(u) && along <= 30.f + AreaEdge(u) && off <= 0.75f + AreaEdge(u))
+                            caught.push_back(u);
+                    }
+        }
+        else if (target && target->IsAlive())
+            caught.push_back(target);
+        Narrate(p, target, Acore::StringFormat("{} Lightning Bolt: a 30 m line - {} caught.", Who(p), caught.size()));
+        // the look: a beam the whole 30 m (to a wall, if one's nearer), drawn to a mark left at its end for a moment,
+        // and a blast on each creature in it
+        {
+            Position end = p->GetFirstCollisionPosition(30.f, ang - p->GetOrientation());
+            end.m_positionZ += 1.2f;
+            if (TempSummon* mark = p->GetMap()->SummonCreature(NPC_BOLT_END, end, nullptr, 3000))
+            {
+                mark->SetFaction(35);
+                mark->SetReactState(REACT_PASSIVE);
+                p->CastSpell(mark, SPELL_VIS_BOLT_BEAM, true);
+            }
+            for (Unit* u : caught)
+                p->CastSpell(u, SPELL_VIS_BOLT_HIT, true);
+        }
+        for (Unit* u : caught)
+            SaveForDamage(p, u, spell, DEX, Dice{ 5 + CastLevel(p, spell->Id, 3), 6, EvocationBonus(p) }, DMG_LIGHTNING, true,
+                "Lightning Bolt");
     }
 
     void ResolveHit(Unit* caster, Unit* target, SpellInfo const* spell)
@@ -3940,16 +4045,20 @@ namespace Dnd
                     }
                 break;
             case SPELL_MAGIC_MISSILE:
+            case SPELL_SCORCHING_RAY:
+            case SPELL_ELDRITCH_BLAST:           // (a beam per cantrip die: two at 5, split the same way)
             {
-                int total = DartsOf(p);
+                bool rays = spell->Id == SPELL_SCORCHING_RAY;
+                int total = VolleyOf(p, spell->Id);
                 DartShot shot{ total, 1 };
-                if (auto q = sDartsInFlight.find(p->GetGUID()); q != sDartsInFlight.end() && !q->second.empty())
+                if (auto q = sDartsInFlight.find({ p->GetGUID(), spell->Id }); q != sDartsInFlight.end() && !q->second.empty())
                 {
                     shot = q->second.front();
                     q->second.pop_front();
                 }
-                if (shot.n >= total)
-                    Narrate(p, target, Acore::StringFormat("{} Magic Missile -> {}: {} darts, auto-hit", Who(p), Who(target), total));
+                if (shot.n >= total && total > 1)
+                    Narrate(p, target, Acore::StringFormat(rays ? "{} Scorching Ray -> {}: {} rays" : spell->Id == SPELL_ELDRITCH_BLAST ?
+                        "{} Eldritch Blast -> {}: {} beams" : "{} Magic Missile -> {}: {} darts, auto-hit", Who(p), Who(target), total));
                 FireDarts(p, target, spell, shot.n, shot.first, total);
                 break;
             }
@@ -3980,7 +4089,7 @@ namespace Dnd
                     for (Combatant const& c : e->order)
                         if (!c.gone && c.alive)
                             if (Unit* u = e->GetUnit(c))
-                                if (u->IsAlive() && u->GetExactDist(&centre) <= 3.f + u->GetCombatReach())   // 3 m (5e: 1.5)
+                                if (u->IsAlive() && InArea(u, centre, 3.f))   // 3 m (5e: 1.5)
                                     caught.push_back(u);
                 }
                 else if (target->IsAlive())
@@ -3994,17 +4103,6 @@ namespace Dnd
             {
                 if (!SavingThrow(p, target, DEX, SpellSaveDC(p), true, "Grease"))
                     KnockProne(p, target);
-                break;
-            }
-            case SPELL_SCORCHING_RAY:
-            {
-                // three rays (one more a slot level above 2nd), each its own attack (BG3 lets you split them; here they all
-                // go at the target)
-                int rays = 1 + CastLevel(p, spell->Id, 2);
-                Narrate(p, target, Acore::StringFormat("{} Scorching Ray -> {}: {} rays", Who(p), Who(target), rays));
-                for (int i = 0; i < rays && target->IsAlive(); ++i)
-                    AttackRoll(p, target, Acore::StringFormat("Scorching Ray ({})", i + 1), atk,
-                        Dice{ 2, 6, i == 0 ? EvocationBonus(p) : 0 }, DMG_FIRE, spell, false, false);
                 break;
             }
             case SPELL_SHATTER:          // everything in the 3 m blast (the spell's area finds them)
@@ -4033,59 +4131,11 @@ namespace Dnd
                 break;
             }
             case SPELL_LIGHTNING_BOLT:
-            {
-                // a 30 m line from the caster through the target: everything within 1.5 m of it saves
-                float ang = p->GetAngle(target);
-                float sx = p->GetPositionX(), sy = p->GetPositionY();
-                std::vector<Unit*> caught;
-                if (Encounter* e = EncounterOf(p->GetGUID()))
-                {
-                    for (Combatant const& c : e->order)
-                        if (!c.gone && c.alive && !c.player)
-                            if (Unit* u = e->GetUnit(c))
-                            {
-                                float dx = u->GetPositionX() - sx, dy = u->GetPositionY() - sy;
-                                float along = dx * std::cos(ang) + dy * std::sin(ang);
-                                float off = std::fabs(-dx * std::sin(ang) + dy * std::cos(ang));
-                                if (u->IsAlive() && along >= 0.f && along <= 30.f && off <= 1.5f + u->GetCombatReach())
-                                    caught.push_back(u);
-                            }
-                }
-                else if (target->IsAlive())
-                    caught.push_back(target);
-                Narrate(p, target, Acore::StringFormat("{} Lightning Bolt: a 30 m line - {} caught.", Who(p), caught.size()));
-                // the look: a beam the whole 30 m (to a wall, if one's nearer), drawn to a mark left at its end for a moment,
-                // and a blast on each creature in it
-                {
-                    Position end = p->GetFirstCollisionPosition(30.f, ang - p->GetOrientation());
-                    end.m_positionZ += 1.2f;
-                    if (TempSummon* mark = p->GetMap()->SummonCreature(NPC_BOLT_END, end, nullptr, 3000))
-                    {
-                        mark->SetFaction(35);
-                        mark->SetReactState(REACT_PASSIVE);
-                        p->CastSpell(mark, SPELL_VIS_BOLT_BEAM, true);
-                    }
-                    for (Unit* u : caught)
-                        p->CastSpell(u, SPELL_VIS_BOLT_HIT, true);
-                }
-                for (Unit* u : caught)
-                    SaveForDamage(p, u, spell, DEX, Dice{ 5 + CastLevel(p, spell->Id, 3), 6, EvocationBonus(p) }, DMG_LIGHTNING, true,
-                        "Lightning Bolt");
+                LightningLine(p, p->GetAngle(target), spell, target);
                 break;
-            }
             case SPELL_FRENZIED_STRIKE:
                 PlayerWeaponAttack(p, target, spell, false, "Frenzied Strike");
                 break;
-            case SPELL_ELDRITCH_BLAST:
-            {
-                // a beam per cantrip die (two at 5), each its own attack; Agonizing Blast adds CHA, Searing Blast 2 more
-                int beams = cd;
-                int bonus = (HasInvocation(p, "Agonizing Blast") ? AbilityMod(p, CHA) : 0) + (HasInvocation(p, "Searing Blast") ? 2 : 0);
-                for (int i = 0; i < beams && target->IsAlive(); ++i)
-                    AttackRoll(p, target, beams > 1 ? Acore::StringFormat("Eldritch Blast ({})", i + 1) : "Eldritch Blast", atk,
-                        Dice{ 1, 10, bonus }, DMG_FORCE, spell, false, false);
-                break;
-            }
             case SPELL_HEX:
             {
                 Combatant* tc = CombatantOf(target->GetGUID());
@@ -4500,7 +4550,7 @@ namespace Dnd
         if (Encounter* e = EncounterOf(p->GetGUID()))
             for (Combatant const& o : e->order)
                 if (!o.player && !o.gone && o.alive)
-                    if (Unit* u = e->GetUnit(o); u && u->IsAlive() && u->GetExactDist2d(&at) <= r + AreaEdge(u))
+                    if (Unit* u = e->GetUnit(o); u && u->IsAlive() && InArea(u, at, r))
                         out.push_back(u);
         return out;
     }
@@ -4701,6 +4751,7 @@ namespace Dnd
                 d.victim = u;
                 d.amount = Dice{ 4 + 2 * (CastLevel(owner, spellId, 2) - 2), 4, 0 }.Roll(false, detail);
                 d.type = DMG_SLASHING;
+                d.spell = info;                  // (its own name in the log - and no swing from the caster)
                 Narrate(owner, u, Acore::StringFormat("   {} starts its turn among the daggers: {} = {} Slashing", Who(u), detail, d.amount));
                 ApplyDamage(d);
                 return false;
@@ -4720,6 +4771,7 @@ namespace Dnd
                 d.victim = u;
                 d.amount = Dice{ 2, 6, 0 }.Roll(false, detail);
                 d.type = DMG_COLD;
+                d.spell = info;
                 Narrate(owner, u, Acore::StringFormat("   The freezing dark bites {}: {} = {} Cold", Who(u), detail, d.amount));
                 ApplyDamage(d);
                 return false;
@@ -4768,6 +4820,27 @@ namespace Dnd
             return;
         switch (spell->Id)
         {
+            // a line or a cone laid on the ground toward the spot: the caster turns to it, and it goes that way
+            case SPELL_LIGHTNING_BOLT:
+            case SPELL_BURNING_HANDS:
+            case SPELL_FEAR:
+            case SPELL_COLOR_SPRAY:
+            {
+                float ang = p->GetExactDist2d(&dest) > 0.1f ? p->GetAngle(&dest) : p->GetOrientation();
+                p->SetOrientation(ang);
+                p->SetFacingTo(ang);
+                if (spell->Id == SPELL_LIGHTNING_BOLT)
+                    LightningLine(p, ang, spell, nullptr);
+                else if (spell->Id != SPELL_COLOR_SPRAY)  // (Color Spray resolves with the caster's facing, after this)
+                {
+                    std::vector<Unit*> caught = InCone(p, ang, spell->Id == SPELL_FEAR ? 9.f : 5.f);
+                    Narrate(p, nullptr, Acore::StringFormat("{} {}: a {} m cone - {} caught.", Who(p), SpellName(spell->Id),
+                        spell->Id == SPELL_FEAR ? 9 : 5, caught.size()));
+                    for (Unit* u : caught)
+                        ResolveHit(p, u, spell);
+                }
+                break;
+            }
             case SPELL_HYPNOTIC_PATTERN:
             {
                 std::vector<Unit*> caught = CreaturesNear(p, dest, 4.5f);
@@ -4869,7 +4942,7 @@ namespace Dnd
             case SPELL_SLEET_STORM:
             {
                 uint32 id = spell->Id;
-                float r = id == SPELL_CLOUD_OF_DAGGERS ? 1.f : (id == SPELL_SLEET_STORM ? 9.f : 6.f);
+                float r = id == SPELL_CLOUD_OF_DAGGERS ? 1.5f : (id == SPELL_SLEET_STORM ? 9.f : 6.f);
                 if (Encounter* e = EncounterOf(p->GetGUID()))
                     e->areas.push_back(Lasting(*e, id, dest, r, p->GetGUID()));
                 char const* what = id == SPELL_CLOUD_OF_DAGGERS ? "a whirl of spectral daggers" : id == SPELL_STINKING_CLOUD ?
@@ -7561,9 +7634,9 @@ class spell_dnd_generic : public SpellScript
 
     bool fromScroll = false;                 // read from a scroll: no slot spent (the scroll is gone by AfterCast)
     int slotBefore = -1;                     // the slot this cast costs, decided before it takes up concentration
-    bool freeDart = false;                   // Magic Missile: one more dart of a cast already paid for
+    bool freeDart = false;                   // Magic Missile / Scorching Ray: one more of a cast already paid for
     bool sphereRoll = false;                 // Flaming Sphere cast on its own turn: it rolls, nothing is paid
-    int dartLooks = 2;                       // Magic Missile: the extra darts the client is shown (Volley)
+    int dartLooks = 2;                       // Magic Missile / Scorching Ray: the extra ones the client is shown (Volley)
 
     SpellCastResult CheckCast()
     {
@@ -7722,10 +7795,10 @@ class spell_dnd_generic : public SpellScript
             why = "You can only do that in combat.";
         else if (a->outOfCombatOnly && fighting)
             why = "You can't do that in combat.";
-        else if (!extra && !gwm && !CanPay(p, id == SPELL_MAGIC_MISSILE && !GetCastItem() && CombatantOf(p->GetGUID()) &&
-            CombatantOf(p->GetGUID())->dartsLeft > 0 ? COST_NONE : CostFor(p, id, a->cost), why))
+        else if (!extra && !gwm && !CanPay(p, FreeVolley(p, id, GetCastItem() != nullptr) ? COST_NONE : CostFor(p, id, a->cost), why))
             ;
-        else if (int sl = SlotToSpend(p, id, a->slotLevel); sl >= 1 && SlotsLeft(p, sl) <= 0 && !GetCastItem())
+        else if (int sl = SlotToSpend(p, id, a->slotLevel); sl >= 1 && SlotsLeft(p, sl) <= 0 && !GetCastItem() &&
+            !FreeVolley(p, id, false))
             why = IsClass(p, CLASS_DND_WARLOCK) ? std::string("No Pact Magic slots left. A short rest restores them.")
                 : Acore::StringFormat("No level {} spell slots left. Rest to recover them{}.", sl, [&]
                     {
@@ -7744,9 +7817,9 @@ class spell_dnd_generic : public SpellScript
     // (looks only - the spell resolved all three; tools/make_patch.py build_visuals has their look)
     static void Volley(Unit* caster, Unit* target, uint32 spellId, int extra)
     {
-        if (!target || (spellId != SPELL_MAGIC_MISSILE && spellId != SPELL_SCORCHING_RAY))
+        if (!target || !IsVolley(spellId))
             return;
-        uint32 look = spellId == SPELL_MAGIC_MISSILE ? SPELL_VIS_DART : SPELL_VIS_RAY;
+        uint32 look = spellId == SPELL_MAGIC_MISSILE ? SPELL_VIS_DART : spellId == SPELL_ELDRITCH_BLAST ? SPELL_VIS_EB_BEAM : SPELL_VIS_RAY;
         ObjectGuid at = target->GetGUID();
         for (int k = 1; k <= extra; ++k)
             caster->m_Events.AddEventAtOffset([caster, at, look]()
@@ -7756,13 +7829,42 @@ class spell_dnd_generic : public SpellScript
             }, Milliseconds(k * 170));
     }
 
+    // the core finds an area's creatures by 3D distance plus their combat reach (1.5 m past the drawn circle, and a
+    // creature on a slope above or below missed); ours is the circle on the ground (InArea): a creature is in it when its
+    // body touches it. A cone keeps the core's angle and takes this rule's reach
+    void FilterArea(std::list<WorldObject*>& targets)
+    {
+        Unit* caster = GetCaster();
+        SpellInfo const* info = GetSpellInfo();
+        if (!caster)
+            return;
+        float r = 0.f;
+        bool cone = false;
+        for (SpellEffectInfo const& fx : info->GetEffects())
+        {
+            if (fx.IsAreaAuraEffect() || fx.HasRadius())
+                r = std::max(r, fx.CalcRadius(caster));
+            uint32 a = fx.TargetA.GetTarget();
+            cone = cone || a == TARGET_UNIT_CONE_ENEMY_24 || a == TARGET_UNIT_CONE_ENEMY_104;
+        }
+        if (r <= 0.f)
+            return;
+        WorldLocation const* d = GetExplTargetDest();
+        Position centre = cone || !d ? caster->GetPosition() : Position(*d);
+        targets.remove_if([&](WorldObject* o)
+        {
+            Unit* u = o->ToUnit();
+            return u && !InArea(u, centre, r);
+        });
+    }
+
     void AfterCastHandler()
     {
         Unit* caster = GetCaster();
         if (!caster)
             return;
         SpellInfo const* info = GetSpellInfo();
-        Volley(caster, GetExplTargetUnit(), info->Id, info->Id == SPELL_MAGIC_MISSILE ? dartLooks : 2);
+        Volley(caster, GetExplTargetUnit(), info->Id, dartLooks);
         if (info->Id == SPELL_TIDAL_WAVE)        // a crest rolls in either side of the main wave: a wall of water (looks only)
         {
             if (WorldLocation const* d = GetExplTargetDest())
@@ -7836,14 +7938,19 @@ class spell_dnd_generic : public SpellScript
                     info->Id == SPELL_CALL_LIGHTNING || info->Id == SPELL_SLEEP || info->Id == SPELL_CLOUD_OF_DAGGERS ||
                     info->Id == SPELL_WEB || info->Id == SPELL_STINKING_CLOUD || info->Id == SPELL_HUNGER_OF_HADAR ||
                     info->Id == SPELL_SLEET_STORM || info->Id == SPELL_CREATE_BONFIRE || info->Id == SPELL_FLAMING_SPHERE ||
-                    info->Id == SPELL_THUNDER_STEP || info->Id == SPELL_BLACK_TENTACLES || info->Id == SPELL_DIMENSION_DOOR)
+                    info->Id == SPELL_THUNDER_STEP || info->Id == SPELL_BLACK_TENTACLES || info->Id == SPELL_DIMENSION_DOOR ||
+                    info->Id == SPELL_LIGHTNING_BOLT || info->Id == SPELL_BURNING_HANDS || info->Id == SPELL_FEAR ||
+                    info->Id == SPELL_COLOR_SPRAY)
                     ResolveDest(p, *dest, info);
             if (a && a->slotLevel >= 1 && !freeDart && !sphereRoll)
                 WildSurge(p);                    // a wild sorcerer's magic may surge
-            if (info->Id == SPELL_MAGIC_MISSILE && me && me->dartsLeft > 0)
-                Dnd::Log(p, Acore::StringFormat("|cffb48cff{} dart{} left:|r cast Magic Missile again at any target (free), or "
-                    "End Turn sends {} at the same one.", me->dartsLeft, me->dartsLeft == 1 ? "" : "s",
+            if (IsVolley(info->Id) && me && me->dartsLeft > 0 && me->dartSpell == info->Id)
+            {
+                char const* one = info->Id == SPELL_SCORCHING_RAY ? "ray" : info->Id == SPELL_ELDRITCH_BLAST ? "beam" : "dart";
+                Dnd::Log(p, Acore::StringFormat("|cffb48cff{} {}{} left:|r cast {} again at any target (free), or End Turn sends "
+                    "{} at the same one.", me->dartsLeft, one, me->dartsLeft == 1 ? "" : "s", info->SpellName[0],
                     me->dartsLeft == 1 ? "it" : "them"));
+            }
         }
         ResolveCast(caster, info);
         if (Player* p = caster->ToPlayer())
@@ -7876,8 +7983,12 @@ class spell_dnd_generic : public SpellScript
                             GetSpellInfo()->SpellName[0], slotBefore));
                 }
             }
-            if (GetSpellInfo()->Id == SPELL_MAGIC_MISSILE)
-                freeDart = TakeDart(p, GetExplTargetUnit(), GetCastItem() != nullptr, dartLooks);
+            // a volley under way and something else done: the rest fly first, at the last one's target
+            if (Combatant* vc = CombatantOf(p->GetGUID()); vc && vc->dartsLeft > 0 && vc->dartSpell != GetSpellInfo()->Id &&
+                GetAction(GetSpellInfo()->Id))
+                FlushDarts(p);
+            if (IsVolley(GetSpellInfo()->Id))
+                freeDart = TakeDart(p, GetSpellInfo()->Id, GetExplTargetUnit(), GetCastItem() != nullptr, dartLooks);
             if (GetSpellInfo()->Id == SPELL_FLAMING_SPHERE)
                 if (Combatant* sc = CombatantOf(p->GetGUID()); sc && sc->sphereTurn)
                     sphereRoll = true;
@@ -7932,6 +8043,10 @@ class spell_dnd_generic : public SpellScript
         BeforeCast += SpellCastFn(spell_dnd_generic::BeforeCastHandler);
         AfterCast += SpellCastFn(spell_dnd_generic::AfterCastHandler);
         OnEffectHitTarget += SpellEffectFn(spell_dnd_generic::HandleHit, EFFECT_0, SPELL_EFFECT_ANY);
+        OnObjectAreaTargetSelect += SpellObjectAreaTargetSelectFn(spell_dnd_generic::FilterArea, EFFECT_ALL, TARGET_UNIT_DEST_AREA_ENEMY);
+        OnObjectAreaTargetSelect += SpellObjectAreaTargetSelectFn(spell_dnd_generic::FilterArea, EFFECT_ALL, TARGET_UNIT_SRC_AREA_ENEMY);
+        OnObjectAreaTargetSelect += SpellObjectAreaTargetSelectFn(spell_dnd_generic::FilterArea, EFFECT_ALL, TARGET_UNIT_CONE_ENEMY_24);
+        OnObjectAreaTargetSelect += SpellObjectAreaTargetSelectFn(spell_dnd_generic::FilterArea, EFFECT_ALL, TARGET_UNIT_CONE_ENEMY_104);
     }
 };
 

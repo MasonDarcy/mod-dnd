@@ -225,14 +225,52 @@ namespace Dnd
             return;
         }
         bool sphere = c->sphereTurn && IsTurnOf(p);
-        Send(p, Acore::StringFormat("E^1^{}^{}^{}^{}^{:.1f}^{:.1f}^{}^{}", IsTurnOf(p) ? 1 : 0,
+        Send(p, Acore::StringFormat("E^1^{}^{}^{}^{}^{:.1f}^{:.1f}^{}^{}^{}", IsTurnOf(p) ? 1 : 0,
             (!c->actionUsed || c->extraAttacks > 0 || (c->gwmReady && !c->bonusUsed)) ? 1 : 0, (!c->bonusUsed || c->bonusExtra) ? 1 : 0,
-            c->reactionUsed ? 0 : 1, sphere ? c->sphereMoved : c->moved, sphere ? SPHERE_ROLL : c->moveMax, c->dartsLeft, sphere ? 1 : 0));
+            c->reactionUsed ? 0 : 1, sphere ? c->sphereMoved : c->moved, sphere ? SPHERE_ROLL : c->moveMax, c->dartsLeft, sphere ? 1 : 0,
+            c->dartsLeft > 0 ? c->dartSpell : 0));
     }
 
     // ------------------------------------------------------------------ what you can see
     // a lasting area's patch on the ground: (encounter, area spell, owner, where) -> the dynamic object showing it
     static std::map<std::tuple<uint32, uint32, uint64, int, int>, ObjectGuid> sGround;
+    // and what stands in an area while it lasts (Hunger of Hadar's tentacles), by the same key
+    static std::map<std::tuple<uint32, uint32, uint64, int, int>, std::vector<ObjectGuid>> sGroundBits;
+
+    static void DespawnGroundBits(Unit* anyone, std::tuple<uint32, uint32, uint64, int, int> const& key)
+    {
+        auto itr = sGroundBits.find(key);
+        if (itr == sGroundBits.end())
+            return;
+        if (anyone)
+            for (ObjectGuid g : itr->second)
+                if (Creature* b = ObjectAccessor::GetCreature(*anyone, g))
+                    b->DespawnOrUnsummon();
+        sGroundBits.erase(itr);
+    }
+
+    // Hunger of Hadar: five of Yogg-Saron's thin tentacles writhe up out of the blackness, round its inside edge
+    static std::vector<ObjectGuid> SummonTentacles(Unit* caster, Area const& a)
+    {
+        std::vector<ObjectGuid> out;
+        float turn = frand(0.f, 2.f * float(M_PI));
+        for (int i = 0; i < 5; ++i)
+        {
+            float ang = turn + i * 2.f * float(M_PI) / 5.f + frand(-0.3f, 0.3f), dist = a.radius * frand(0.45f, 0.8f);
+            float x = a.pos.GetPositionX() + dist * std::cos(ang), y = a.pos.GetPositionY() + dist * std::sin(ang);
+            float z = caster->GetMap()->GetHeight(caster->GetPhaseMask(), x, y, a.pos.GetPositionZ() + 3.f);
+            if (z <= INVALID_HEIGHT || std::fabs(z - a.pos.GetPositionZ()) > 4.f)
+                z = a.pos.GetPositionZ();
+            if (TempSummon* t = caster->GetMap()->SummonCreature(NPC_HADAR_TENTACLE, Position(x, y, z - 0.3f, frand(0.f, 6.28f)),
+                nullptr, 3600000))
+            {
+                t->SetFaction(35);
+                t->SetReactState(REACT_PASSIVE);
+                out.push_back(t->GetGUID());
+            }
+        }
+        return out;
+    }
 
     static void EndAreasByRound(Encounter& e);
 
@@ -403,6 +441,8 @@ namespace Dnd
             }
             d->SetDuration(600000);              // (taken away when the area goes)
             sGround[key] = d->GetGUID();
+            if (a.spellId == SPELL_HUNGER_OF_HADAR || a.spellId == SPELL_BLACK_TENTACLES)   // (the tentacles writhe up out of it)
+                sGroundBits[key] = SummonTentacles(caster, a);
         }
         SyncSpheres(e, anyone);
         for (auto itr = sGround.begin(); itr != sGround.end();)
@@ -415,6 +455,7 @@ namespace Dnd
             if (anyone)
                 if (DynamicObject* d = ObjectAccessor::GetDynamicObject(*anyone, itr->second))
                     d->Remove();
+            DespawnGroundBits(anyone, itr->first);
             itr = sGround.erase(itr);
         }
     }
@@ -454,6 +495,7 @@ namespace Dnd
             if (anyone)
                 if (DynamicObject* d = ObjectAccessor::GetDynamicObject(*anyone, itr->second))
                     d->Remove();
+            DespawnGroundBits(anyone, itr->first);
             itr = sGround.erase(itr);
         }
     }

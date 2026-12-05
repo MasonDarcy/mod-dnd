@@ -816,9 +816,9 @@ namespace Dnd
         if (spellId == SPELL_SPIRITUAL_WEAPON)
             if (Combatant* c = CombatantOf(p->GetGUID()); c && c->spiritWeapon)
                 return 0;                    // the weapon is already out: it strikes again for nothing
-        if (spellId == SPELL_MAGIC_MISSILE)
-            if (Combatant* c = CombatantOf(p->GetGUID()); c && c->dartsLeft > 0)
-                return 0;                    // darts still to send from the one already cast
+        if (spellId == SPELL_MAGIC_MISSILE || spellId == SPELL_SCORCHING_RAY)
+            if (Combatant* c = CombatantOf(p->GetGUID()); c && c->dartsLeft > 0 && c->dartSpell == spellId)
+                return 0;                    // darts (rays) still to send from the one already cast: they keep its level
         if (spellId == SPELL_FLAMING_SPHERE)
             if (Combatant* c = CombatantOf(p->GetGUID()); c && c->sphereTurn)
                 return 0;                    // the sphere's own turn: the cast rolls it

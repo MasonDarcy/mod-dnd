@@ -58,3 +58,14 @@ INSERT INTO `creature_template_model` (`CreatureID`, `Idx`, `CreatureDisplayID`,
   VALUES (9103005, 0, 25540, 1.0, 1, 0);
 INSERT INTO `creature_template_movement` (`CreatureId`, `Ground`, `Swim`, `Flight`, `Rooted`, `Chase`, `Random`)
   VALUES (9103005, 1, 0, 0, 0, 0, 0);
+CREATE TEMPORARY TABLE `dnd_tmp_ct` SELECT * FROM `creature_template` WHERE `entry` = 30106;
+UPDATE `dnd_tmp_ct` SET `entry` = 9103006, `name` = 'Hunger of Hadar', `subname` = '', `faction` = 35, `npcflag` = 0,
+  `unit_flags` = 33554434, `unit_flags2` = 2048, `flags_extra` = 2, `AIName` = '', `ScriptName` = '', `MovementType` = 0,
+  `minlevel` = 1, `maxlevel` = 1, `lootid` = 0, `mingold` = 0, `maxgold` = 0, `speed_walk` = 1, `speed_run` = 1,
+  `HoverHeight` = 1, `RegenHealth` = 0;
+INSERT INTO `creature_template` SELECT * FROM `dnd_tmp_ct`;
+DROP TEMPORARY TABLE `dnd_tmp_ct`;
+INSERT INTO `creature_template_model` (`CreatureID`, `Idx`, `CreatureDisplayID`, `DisplayScale`, `Probability`, `VerifiedBuild`)
+  VALUES (9103006, 0, 28815, 0.25, 1, 0);
+INSERT INTO `creature_template_movement` (`CreatureId`, `Ground`, `Swim`, `Flight`, `Rooted`, `Chase`, `Random`)
+  VALUES (9103006, 1, 0, 0, 0, 0, 0);

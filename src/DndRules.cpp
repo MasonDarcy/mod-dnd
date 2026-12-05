@@ -1086,6 +1086,12 @@ namespace Dnd
         return std::max(0.3f, u->GetFloatValue(UNIT_FIELD_BOUNDINGRADIUS));
     }
 
+    bool InArea(Unit const* u, Position const& centre, float radius)
+    {
+        return u->GetExactDist2d(&centre) <= radius + AreaEdge(u) &&
+            std::fabs(u->GetPositionZ() - centre.GetPositionZ()) <= std::max(4.f, radius);
+    }
+
     // stunned, paralysed (held, or in a lair's grip), asleep, entranced, laughing helplessly, turned, banished, or down:
     // incapacitated, and an incapacitated creature takes no reactions
     bool CantReact(Combatant const& c)
@@ -1317,7 +1323,10 @@ namespace Dnd
         sDealing = true;
         if (d.melee || !d.spell)
         {
-            uint32 hitInfo = HITINFO_AFFECTS_VICTIM | (d.crit ? HITINFO_CRITICALHIT : 0);
+            // a blow shows its swing; anything else with no spell of its own (a lasting area's bite, burning, acid, a
+            // lair, the weather) only its number - or the caster seems to take a swing at whoever it hurts, and with no
+            // attacker the victim at itself
+            uint32 hitInfo = HITINFO_AFFECTS_VICTIM | (d.crit ? HITINFO_CRITICALHIT : 0) | (d.melee ? 0 : HITINFO_NO_ANIMATION);
             attacker->SendAttackStateUpdate(hitInfo, d.victim, 1, mask, amount, absorbed, 0, VICTIMSTATE_HIT, 0);
             Unit::DealDamage(attacker, d.victim, amount, nullptr, DIRECT_DAMAGE, mask, nullptr, false);
         }

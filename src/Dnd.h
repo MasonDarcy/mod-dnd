@@ -182,6 +182,7 @@ namespace Dnd
         SPELL_VIS_BOLT_HIT      = 201615,   // looks only: the blast on each creature the beam catches
         SPELL_VIS_TIDAL_CREST   = 201616,   // looks only: a crest of Tidal Wave's wall, either side of the main wave
         SPELL_VIS_GUARDIAN_SMITE = 201617,  // looks only: a spirit guardian strikes a creature among them
+        SPELL_VIS_EB_BEAM       = 201640,   // looks only: Eldritch Blast's second beam (Volley; tools/spell_looks.py)
         SPELL_VIS_GORE_BURST    = 201618,   // looks only: a creature killed by a spell bursts apart (SpellKillGore)
         SPELL_VIS_BONE_BURST    = 201619,   // looks only: the same for the undead - a shower of bones
         SPELL_VIS_GORE_FIRE     = 201620,   // looks only: and the killing spell's own mark on it: fire,
@@ -559,6 +560,9 @@ namespace Dnd
     // how far past an area's edge a creature can stand and still be caught: its body (bounding radius), so the ring on
     // the ground is the truth - a creature whose feet overlap it is in
     float AreaEdge(Unit const* u);
+    // in an area: its body touches the circle drawn on the ground (the flat distance from the centre within the radius
+    // and its own size) and it isn't far above or below - one rule for every area, the core's and ours
+    bool InArea(Unit const* u, Position const& centre, float radius);
     std::string Name(Unit* u);
 
     // ---------------------------------------------------------------- damage
@@ -642,8 +646,10 @@ namespace Dnd
         bool divineUsed = false;             // Divine Strike (a cleric from 8): once a turn
         uint8 bonusExtra = 0;                // Fast Hands (Thief): a second Bonus Action
         bool stepJump = false;               // Step of the Wind: jumps doubled this turn
-        int dartsLeft = 0;                   // Magic Missile: darts still to send this turn (each recast is one, free)
-        ObjectGuid dartAt;                   // and where the last one went (End Turn sends the rest there)
+        int dartsLeft = 0;                   // Magic Missile's darts / Scorching Ray's rays still to send this turn (each recast
+                                             // is one, free, at any target)
+        uint32 dartSpell = 0;                // which of the two they are
+        ObjectGuid dartAt;                   // and where the last one went (End Turn, or another action, sends the rest there)
         bool sphereTurn = false;             // Flaming Sphere: its turn, after its caster's (a free recast rolls it)
         float sphereMoved = 0.f;             // and how far it has rolled in it (9 m; a ram stops it)
         bool guardiansHit = false;           // Spirit Guardians struck it this turn (starting among them or coming in): once a turn
@@ -1208,6 +1214,7 @@ namespace Dnd
     uint32 const NPC_GORE_MEAT1 = 9103003;   // the pieces a creature killed by a spell bursts into (tools/summons.py): flesh,
     uint32 const NPC_GORE_MEAT2 = 9103004;
     uint32 const NPC_GORE_BONES = 9103005;   //   and bones
+    uint32 const NPC_HADAR_TENTACLE = 9103006;   // Hunger of Hadar: tentacles writhing up out of the dark, while it lasts
     uint32 const DISPLAY_BONE_PILE = 25537;  // what's left of its body: a heap of bones (still lootable; whole again on respawn)
     uint32 const SPELL_FLAME_SPHERE_LOOK = 55928;   // (stock: Ahn'kahet's flame sphere, a molten ball on an invisible stalker)
     std::vector<ObjectGuid> BossUnitsOf(ObjectGuid player);   // the creatures engaged as this player's "boss" units
