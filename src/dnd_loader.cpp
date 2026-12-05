@@ -46,7 +46,9 @@ namespace Dnd
         {
             PushSheet(p);
             PushSkills(p);
-            if (!GetSheet(p).created)
+            // a new character's prologue plays first (DndCinema.cpp), and opens character creation when it ends
+            bool held = msg == "hello" && CinemaHello(p);
+            if (!GetSheet(p).created && !held && !InCinema(p))
                 Send(p, "C^open");           // not built yet: the addon opens character creation
             PushEconomy(p);
             if (Encounter* e = EncounterOf(p->GetGUID()))
@@ -67,6 +69,8 @@ namespace Dnd
             TavernMessage(p, msg.substr(4));
         else if (msg.rfind("jig^", 0) == 0)
             JigMessage(p, msg.substr(4));
+        else if (msg.rfind("cine^", 0) == 0)
+            CinemaMessage(p, msg.substr(5));
         else if (msg.rfind("aoe^", 0) == 0)
             AoePreview(p, msg.substr(4));
         else if (msg == "inspect")
@@ -155,6 +159,7 @@ public:
     void OnPlayerFirstLogin(Player* p) override
     {
         SetupNewCharacter(p);
+        QueueFirstLoginCinema(p);            // the campaign's prologue, if it has one (DndCinema.cpp)
     }
 
     void OnPlayerLogin(Player* p) override
@@ -179,6 +184,7 @@ public:
 
     void OnPlayerLogout(Player* p) override
     {
+        ForgetCinema(p);                         // (the cast and the camera go, the view and the phase come back)
         ForgetJig(p);                            // (the spell jig's borrowed build goes back before anything is saved)
         ForgetReview(p);                         // (out of GM mode before anything is saved)
         AoePreview(p, "");
@@ -204,6 +210,7 @@ public:
 
     void OnPlayerMapChanged(Player* p) override
     {
+        StopCinema(p, false);
         StopSneaking(p, "");
         CloseDialogue(p, false);
         OnPlayerLeft(p);
@@ -238,14 +245,21 @@ public:
 
     void OnPlayerUpdate(Player* p, uint32 diff) override
     {
-        UpdateGate(p, diff);
+        UpdateCinema(p, diff);
+        bool watching = InCinema(p);             // (a scene is playing: the world waits - its phase is the scene's)
+        if (!watching)
+            UpdateGate(p, diff);
         KeepQuillboarLook(p);
         UpdateWeatherAura(p, diff);
-        UpdatePlaces(p, diff);
+        if (!watching)
+            UpdatePlaces(p, diff);
         UpdateFood(p, diff);
-        UpdateDialogue(p, diff);
-        UpdateTreats(p, diff);
-        UpdateTavern(p, diff);
+        if (!watching)
+        {
+            UpdateDialogue(p, diff);
+            UpdateTreats(p, diff);
+            UpdateTavern(p, diff);
+        }
         UpdateDowned(p);
         UpdateFallen(p, diff);
         // a released spirit has no corpse to run back to: Brother Marrow, at the graveyard, raises the dead
@@ -548,6 +562,7 @@ public:
             { "jig", HandleJig, rbac::RBAC_PERM_COMMAND_DEBUG, Console::No },
             { "party", HandleParty, rbac::RBAC_PERM_COMMAND_DEBUG, Console::Yes },
             { "difficulty", HandleDifficulty, rbac::RBAC_PERM_COMMAND_DEBUG, Console::Yes },
+            { "cinema", HandleCinema, rbac::RBAC_PERM_COMMAND_DEBUG, Console::No },
         };
         static ChatCommandTable root = { { "dnd", dndTable } };
         return root;
@@ -600,6 +615,7 @@ public:
     static bool HandleReload(ChatHandler* handler)
     {
         LoadWorldData();
+        ReloadCinemas();
         handler->SendSysMessage("mod-dnd: stat blocks and encounters reloaded.");
         return true;
     }
@@ -746,6 +762,45 @@ public:
     static bool HandleSceneryCheck(ChatHandler* handler, Optional<uint32> first, Optional<uint32> last)
     {
         CheckScenery(handler, first.value_or(9006001), last.value_or(9006999));
+        return true;
+    }
+
+    // a scene (DndCinema.cpp): .dnd cinema [id] plays it for you (the first one with no id); stop, reload (its tables),
+    // list; a second number plays it that many times faster (the timing, not the moves)
+    static bool HandleCinema(ChatHandler* handler, Optional<std::string> what, Optional<float> speed)
+    {
+        Player* p = handler->GetPlayer();
+        if (!p)
+            return false;
+        std::string w = what.value_or("");
+        if (w == "stop")
+        {
+            StopCinema(p, false);
+            return true;
+        }
+        if (w == "reload")
+        {
+            ReloadCinemas();
+            handler->SendSysMessage("Cinematics reloaded.");
+            return true;
+        }
+        std::vector<uint32> ids = CinemaIds();
+        if (w == "list" || ids.empty())
+        {
+            for (uint32 id : ids)
+                handler->PSendSysMessage("cinema {}: {} s", id, CinemaLength(id) / 1000);
+            if (ids.empty())
+                handler->SendSysMessage("This realm has no cinematics.");
+            return true;
+        }
+        uint32 id = w.empty() ? ids.front() : uint32(std::strtoul(w.c_str(), nullptr, 10));
+        std::string why = CinemaCheck(p, id);
+        if (!why.empty())
+        {
+            handler->PSendSysMessage("Can't play cinema {}: {}.", id, why);
+            return true;
+        }
+        StartCinema(p, id, speed.value_or(1.f));
         return true;
     }
 

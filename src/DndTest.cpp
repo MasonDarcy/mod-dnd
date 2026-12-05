@@ -365,6 +365,7 @@ namespace
         {
             AbortEncounter(p);
             CloseDialogue(p, false);
+            ForgetCinema(p);                         // (a scene still playing: its cast goes with the bot)
             OnPlayerLeft(p);
             WorldSession* session = p->GetSession();
             p->CleanupsBeforeDelete();
@@ -9909,7 +9910,8 @@ namespace
                 "pick^style^X", "pick^unknown^x", "build^", "build^a^b^c^d^e", "build^99,99,99,99,99,99^0^1^Sage^Arcana,History",
                 "build^15,13,14,8,12,10^7^7^Sage^Arcana,History", "build^15,13,14,8,12,10^0^2^Nobody^Arcana,History", "say^", "say^999",
                 "say^-1", "bye", "tav^", "tav^play^dice^-5", "tav^play^nothing^100", "tav^act^", "tav^act^hit^9", "tav^leave",
-                "treatgame^", "treatgame^x^y^z", "treatgame^999999^1^1", "endturn", "hello", "sheet", std::string(300, '^'),
+                "treatgame^", "treatgame^x^y^z", "treatgame^999999^1^1", "endturn", "hello", "sheet", "cine^", "cine^skip",
+                "cine^nonsense", std::string(300, '^'),
                 std::string(250, 'x') };
             AddBot(s, fig1);
             AddMob(s, {});
@@ -13910,6 +13912,296 @@ namespace
                 StoryTestSet("story:thrall_redeemed", was[0]);
                 StoryTestSet("story:thrall_beaten", was[1]);
             });
+        });
+
+        // ============================================================ cinematics (DndCinema.cpp; Razorman's prologue)
+        // a hero at the Razorfen camp, where the prologue is staged
+        BotOpt const atCamp = [] { BotOpt o{ FIGHTER, 1 }; o.at = true; o.map = 1; o.x = -4590.f; o.y = -2280.f; return o; }();
+        uint32 const PROLOGUE = 1;
+        uint32 const CINEMA_PHASE = 1u << 29;
+        auto notRazorman = [](Ctx&)
+        {
+            if (IsRazorman())
+                return false;
+            Out("      (skipped: not the Razorman realm)");
+            return true;
+        };
+        // everything a scene changes on its viewer is back as it was, and its cast is gone
+        auto expectRestored = [=](Script& s, std::string const& how)
+        {
+            s.Wait(500);                             // (an unsummoned creature leaves the map on its next update)
+            Act(s, [=](Ctx& c)
+            {
+                if (!IsRazorman())
+                    return;
+                Player* p = Bot(c);
+                Check(c, !InCinema(p), how + ": the scene is over");
+                CheckEq(c, double(p->GetPhaseMask()), double(PHASEMASK_NORMAL), how + ": back in the everyday phase");
+                Check(c, p->GetViewpoint() == nullptr, how + ": the view is the hero's own again");
+                Check(c, !p->HasUnitState(UNIT_STATE_ROOT), how + ": free to move");
+                CheckEq(c, double(p->GetDisplayId()), c.v["display"], how + ": the hero looks like themselves");
+                int left = 0;
+                for (std::size_t i = 0; i < c.mobs.size(); ++i)
+                    if (Creature* a = ObjectAccessor::GetCreature(*p, c.mobs[i]))
+                        left += a->IsInWorld();
+                CheckEq(c, left, 0, how + ": the cast and the camera are gone");
+                c.mobs.clear();
+            });
+        };
+        // the scene's cast and camera, kept in c.mobs for expectRestored (cleared before the bots are removed)
+        auto rememberCast = [](Ctx& c, Player* p)
+        {
+            c.mobs = CinemaCast(p);
+            c.mobs.push_back(CinemaCamera(p));
+        };
+
+        add("cinema.the_prologue_is_staged", [=](Script& s)
+        {
+            // every shot sees what it means to: the ground and the world's models stay out of the line from the eye
+            // (where the client hangs the camera: num metres back from the marker, a little above) to what it looks
+            // at; every mark of the cast is on the ground, not in a rock
+            AddBot(s, atCamp);
+            Act(s, [=](Ctx& c)
+            {
+                if (notRazorman(c))
+                    return;
+                std::vector<uint32> ids = CinemaIds();
+                Check(c, std::find(ids.begin(), ids.end(), PROLOGUE) != ids.end(), "the prologue is loaded");
+                Check(c, CinemaLength(PROLOGUE) >= 90000 && CinemaLength(PROLOGUE) <= 180000,
+                    Acore::StringFormat("a prologue of two minutes or so ({} s)", CinemaLength(PROLOGUE) / 1000));
+                Map* m = Bot(c)->GetMap();
+                float const PITCH = 20.f * float(M_PI) / 180.f;
+                // one camera position: the marker at (x, y, z) looking along o, the eye num metres back and a little up
+                auto shotSees = [&](float x, float y, float z, float o, float num, std::string const& what)
+                {
+                    float ex = x - num * std::cos(o), ey = y - num * std::sin(o), ez = z + num * std::sin(PITCH);
+                    m->LoadGrid(ex, ey);
+                    std::string where = Acore::StringFormat("{} (eye {:.1f},{:.1f} -> {:.1f},{:.1f})", what, ex, ey, x, y);
+                    float worst = 99.f;
+                    for (int i = 0; i <= 18; ++i)           // (the last metre or two is the subject's own)
+                    {
+                        float u = float(i) / 20.f;
+                        worst = std::min(worst, ez + (z - ez) * u - m->GetGridHeight(ex + (x - ex) * u, ey + (y - ey) * u));
+                    }
+                    Check(c, worst > 0.3f, Acore::StringFormat("{}: the ground stays under the sight line ({:.1f} m)", where, worst));
+                    auto clear = [&](float u)
+                    {
+                        return m->isInLineOfSight(ex, ey, ez, ex + (x - ex) * u, ey + (y - ey) * u, ez + (z - ez) * u,
+                            PHASEMASK_NORMAL, LINEOFSIGHT_CHECK_VMAP, VMAP::ModelIgnoreFlags::Nothing);
+                    };
+                    std::string blocked;
+                    if (!clear(1.f))
+                    {
+                        // where: the first blocked point along the line, and the top of what's there
+                        float lo = 0.f, hi = 1.f;
+                        for (int k = 0; k < 14; ++k)
+                            (clear((lo + hi) / 2.f) ? lo : hi) = (lo + hi) / 2.f;
+                        float bx = ex + (x - ex) * hi, by = ey + (y - ey) * hi, bz = ez + (z - ez) * hi;
+                        blocked = Acore::StringFormat(" (blocked {:.1f} m out, at {:.1f},{:.1f} z {:.1f}: a surface at z {:.1f})",
+                            num * hi, bx, by, bz, m->GetHeight(PHASEMASK_NORMAL, bx, by, bz + 15.f, true, 30.f));
+                    }
+                    Check(c, blocked.empty(), where + ": no rock, tent or tree in the way" + blocked);
+                };
+                int shots = 0, marks = 0, walks = 0;
+                CineMark const* last = nullptr;              // the shot before (a glide sets off from it)
+                std::map<uint8, Position> standing;          // where each actor is, beat by beat (a walk sets off from it)
+                std::vector<CineMark> const all = CinemaMarks(PROLOGUE);
+                for (CineMark const& k : all)
+                {
+                    m->LoadGrid(k.x, k.y);
+                    if (k.kind == "cam")
+                    {
+                        ++shots;
+                        shotSees(k.x, k.y, k.z, k.o, k.num, Acore::StringFormat("shot {}", shots));
+                        // a glide: the marker on the straight line from the last shot's, turning and pulling back as it
+                        // goes (DndCinema.cpp CameraStep; the client's zoom keeps time with it)
+                        if (k.glide > 0 && last)
+                            for (float e : { 0.25f, 0.5f, 0.75f })
+                            {
+                                float turn = std::remainder(k.o - last->o, 2.f * float(M_PI));   // (the short way round)
+                                shotSees(last->x + (k.x - last->x) * e, last->y + (k.y - last->y) * e, last->z + (k.z - last->z) * e,
+                                    last->o + turn * e, last->num + (k.num - last->num) * e,
+                                    Acore::StringFormat("the glide into shot {}, {:.0f}% of the way", shots, e * 100.f));
+                            }
+                        last = &k;
+                    }
+                    else
+                    {
+                        ++marks;
+                        float h = m->GetHeight(PHASEMASK_NORMAL, k.x, k.y, k.z + 3.f, true, 8.f);
+                        Check(c, h > INVALID_HEIGHT && std::fabs(h - k.z) < 1.f, Acore::StringFormat(
+                            "{} of actor {} at {:.0f},{:.0f}: on the ground ({:.1f} vs {:.1f})", k.kind, k.actor, k.x, k.y, k.z, h));
+                        // a walk or a run goes (about) straight there: nothing in the way it would have to go round,
+                        // arriving late for its shot
+                        auto from = standing.find(k.actor);
+                        if ((k.kind == "walk" || k.kind == "run") && from != standing.end())
+                        {
+                            ++walks;
+                            Position const& f = from->second;
+                            float straight = f.GetExactDist2d(k.x, k.y);
+                            PathGenerator path(Bot(c));
+                            path.CalculatePath(f.GetPositionX(), f.GetPositionY(), f.GetPositionZ(), k.x, k.y, k.z, false);
+                            bool direct = !(path.GetPathType() & (PATHFIND_NOPATH | PATHFIND_INCOMPLETE)) &&
+                                path.getPathLength() <= straight * 1.3f + 2.f;
+                            std::string corners;             // (the way it would go instead)
+                            if (!direct)
+                                for (G3D::Vector3 const& v : path.GetPath())
+                                    corners += Acore::StringFormat(" {:.0f},{:.0f}", v.x, v.y);
+                            Check(c, direct, Acore::StringFormat("actor {}'s {} from {:.0f},{:.0f} to {:.0f},{:.0f}: {:.0f} m of path for "
+                                "{:.0f} m (type {}):{}", k.actor, k.kind, f.GetPositionX(), f.GetPositionY(), k.x, k.y,
+                                path.getPathLength(), straight, uint32(path.GetPathType()), corners));
+                        }
+                        standing[k.actor] = Position(k.x, k.y, k.z);
+                    }
+                }
+                Check(c, shots >= 10, Acore::StringFormat("{} shots", shots));
+                Check(c, marks >= 20, Acore::StringFormat("{} marks", marks));
+                Check(c, walks >= 10, Acore::StringFormat("{} walks", walks));
+            });
+        });
+        add("cinema.the_prologue_is_the_viewers_alone", [=](Script& s)
+        {
+            AddBot(s, atCamp);
+            BotOpt friendOpt = atCamp;
+            friendOpt.kind = WIZ;
+            friendOpt.x += 3.f;
+            AddBot(s, friendOpt);
+            Act(s, [=](Ctx& c)
+            {
+                if (notRazorman(c))
+                    return;
+                Player* p = Bot(c, 0);
+                Player* q = Bot(c, 1);
+                ClearMsgs();
+                KeepQuillboarLook(p);                // (what login does: a bot gets it on its first update)
+                c.v["display"] = float(p->GetDisplayId());
+                Check(c, StartCinema(p, PROLOGUE), "the prologue starts");
+                Check(c, InCinema(p) && !InCinema(q), "for the one hero, not the friend beside them");
+                CheckEq(c, double(p->GetPhaseMask()), double(CINEMA_PHASE), "the hero is in the scene's phase");
+                Creature* cam = ObjectAccessor::GetCreature(*p, CinemaCamera(p));
+                Check(c, cam && p->GetViewpoint() == cam, "the view follows the scene's camera");
+                Check(c, p->HasUnitState(UNIT_STATE_ROOT), "the hero holds still");
+                rememberCast(c, p);
+                std::vector<ObjectGuid> cast = CinemaCast(p);
+                Check(c, cast.size() >= 10, Acore::StringFormat("the camp is set: {} on stage", cast.size()));
+                int seen = 0, hidden = 0;
+                for (ObjectGuid g : cast)
+                    if (Creature* a = ObjectAccessor::GetCreature(*p, g))
+                    {
+                        seen += p->CanSeeOrDetect(a);
+                        hidden += !q->CanSeeOrDetect(a);
+                    }
+                CheckEq(c, seen, double(cast.size()), "the hero sees the whole cast");
+                CheckEq(c, hidden, double(cast.size()), "the friend sees none of it");
+                Check(c, !q->CanSeeOrDetect(p) && !p->CanSeeOrDetect(q), "nor each other, while it plays");
+                Check(c, GotExact(p, "KI^start^Thornfeast Eve"), "the hero's addon is told");
+                Check(c, MsgsBy(q, "KI^").empty(), "the friend's isn't");
+                Check(c, !MsgsBy(p, "KI^zoom^").empty(), "the first shot sets the camera's distance");
+            });
+            s.Wait(5000);
+            Act(s, [=](Ctx& c)
+            {
+                if (!IsRazorman())
+                    return;
+                Player* p = Bot(c, 0);
+                Check(c, InCinema(p), "five seconds in, still playing");
+                Check(c, !MsgsBy(p, "KI^title^").empty() || !MsgsBy(p, "KI^say^").empty(), "and it has said something");
+                HandleClientMessage(p, "cine^skip");
+                Check(c, GotExact(p, "KI^end^skipped"), "Escape skips it");
+                Check(c, !GotExact(p, "C^open"), "a hero already made isn't sent to character creation");
+                ClearMsgs();
+                HandleClientMessage(p, "cine^skip");  // (an addon still in a scene the server has lost: a restart)
+                Check(c, GotExact(p, "KI^end^skipped"), "a skip with no scene playing still ends the addon's");
+            });
+            expectRestored(s, "skipped");
+        });
+        add("cinema.the_prologue_plays_to_its_end", [=](Script& s)
+        {
+            AddBot(s, atCamp);
+            Act(s, [=](Ctx& c)
+            {
+                if (notRazorman(c))
+                    return;
+                Player* p = Bot(c);
+                ClearMsgs();
+                KeepQuillboarLook(p);                // (what login does: a bot gets it on its first update)
+                c.v["display"] = float(p->GetDisplayId());
+                Check(c, StartCinema(p, PROLOGUE, 25.f), "the prologue starts (25 times as fast)");
+                rememberCast(c, p);
+            });
+            s.Until([](Ctx& c) { return !IsRazorman() || !InCinema(Bot(c)); }, "the prologue to end", 15000);
+            Act(s, [=](Ctx& c)
+            {
+                if (!IsRazorman())
+                    return;
+                Player* p = Bot(c);
+                Check(c, GotExact(p, "KI^end"), "it ends on its own");
+                std::size_t says = MsgsBy(p, "KI^say^").size(), want = 0;
+                if (QueryResult r = WorldDatabase.Query("SELECT COUNT(*) FROM dnd_cinema_beat WHERE cinema = {} AND kind = 'say'",
+                        PROLOGUE))
+                    want = r->Fetch()[0].Get<uint64>();
+                CheckEq(c, double(says), double(want), "every line of it was spoken");
+                Check(c, want >= 20, Acore::StringFormat("({} lines)", want));
+                bool named = false;
+                for (std::string const& m : MsgsBy(p, "KI^title^"))
+                    named |= m.find("Razorman Christmas") != std::string::npos;
+                bool faded = !MsgsBy(p, "KI^fade^in").empty();
+                Check(c, named, "the campaign's name comes up");
+                Check(c, faded, "it fades up from black");
+                for (std::string const& m : MsgsBy(p, "KI^say^"))
+                    Check(c, Split(m, '^').size() == 4, "a line with no '^' in it: " + m);
+            });
+            expectRestored(s, "played out");
+        });
+        add("cinema.a_new_hero_sees_the_prologue_before_making_themselves", [=](Script& s)
+        {
+            AddBot(s, atCamp);
+            Act(s, [=](Ctx& c)
+            {
+                if (notRazorman(c))
+                    return;
+                Player* p = Bot(c);
+                GetSheet(p).created = false;         // (a character not made yet: the addon's creation waits)
+                KeepQuillboarLook(p);                // (what login does: a bot gets it on its first update)
+                c.v["display"] = float(p->GetDisplayId());
+                ClearMsgs();
+                QueueFirstLoginCinema(p);
+                Check(c, CinemaPending(p), "a first login queues the prologue");
+                HandleClientMessage(p, "hello");
+                Check(c, !GotExact(p, "C^open"), "character creation waits for it");
+                Check(c, !InCinema(p), "it starts a moment after the addon is up, not at once");
+            });
+            s.Until([](Ctx& c) { return !IsRazorman() || InCinema(Bot(c)); }, "the prologue to start after the hello", 6000);
+            Act(s, [=](Ctx& c)
+            {
+                if (!IsRazorman())
+                    return;
+                Player* p = Bot(c);
+                rememberCast(c, p);
+                ClearMsgs();
+                HandleClientMessage(p, "hello");     // a /reload in the middle of it
+                Check(c, GotExact(p, "KI^start^Thornfeast Eve^resume"), "a /reload picks the scene back up");
+                Check(c, !GotExact(p, "C^open"), "and creation still waits");
+                HandleClientMessage(p, "cine^skip");
+                Check(c, GotExact(p, "KI^end^skipped"), "skipped");
+                Check(c, GotExact(p, "C^open"), "and on to making the character");
+                Check(c, !CinemaPending(p), "nothing left queued");
+            });
+            expectRestored(s, "after the first login");
+            Act(s, [=](Ctx& c)
+            {
+                if (!IsRazorman())
+                    return;
+                Player* p = Bot(c);
+                GetSheet(p).created = true;
+                ClearMsgs();
+                HandleClientMessage(p, "cine^play");
+                Check(c, InCinema(p), "/prologue plays it again");
+                rememberCast(c, p);
+                HandleClientMessage(p, "cine^play");  // (again, mid-scene: the addon's /prologue skips; a stray play is harmless)
+                HandleClientMessage(p, "cine^skip");
+            });
+            expectRestored(s, "after /prologue");
         });
 
         add("multi.a_friendly_talker_can_be_attacked_between_fights", [=](Script& s)

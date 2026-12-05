@@ -1089,6 +1089,26 @@ namespace Dnd
     bool HasEvasion(Unit* u);                // a rogue or monk from 7: a DEX save for half takes none, a failed one half
     // Razorman Christmas (DndRazorman.cpp): every hero is a quillboar of one of three tribes (the subrace), and looks it
     void KeepQuillboarLook(Player* p);       // on login, a tribe chosen, and now and then (cheap when nothing changed)
+    // cinematics (DndCinema.cpp): a scene staged for one player - its own cast, a camera the view follows, subtitles
+    bool InCinema(Player* p);
+    bool StartCinema(Player* p, uint32 id, float speed = 1.f);
+    void StopCinema(Player* p, bool finished);
+    std::string CinemaCheck(Player* p, uint32 id);          // why a scene can't play now ("": it can)
+    void QueueFirstLoginCinema(Player* p);    // a new character: the 'first_login' scene, once the addon's hello comes
+    bool CinemaHello(Player* p);              // the addon is up: a queued scene starts soon (true: hold character creation)
+    void UpdateCinema(Player* p, uint32 diff);
+    void CinemaMessage(Player* p, std::string const& msg);  // the addon's "cine^skip" / "cine^play"
+    void ForgetCinema(Player* p);             // logging out, changing maps
+    void ReloadCinemas();
+    uint32 CinemaLength(uint32 id);
+    std::vector<uint32> CinemaIds();
+    ObjectGuid CinemaCamera(Player* p);
+    std::vector<ObjectGuid> CinemaCast(Player* p);
+    bool CinemaPending(Player* p);
+    // a scene's marks and shots, for the staging test: the cast's own marks first (kind "mark"), then every cam / place /
+    // walk / run beat in order (a shot: x, y, z what it looks at, o the way, num how far back, glide its ms to get there)
+    struct CineMark { std::string kind; uint8 actor; float x, y, z, o, num; int32 glide; };
+    std::vector<CineMark> CinemaMarks(uint32 id);
     bool ConfiguredTownZone(uint32 zone, bool& configured);   // Dnd.TownZones, when the realm lists its own
     int MartialDie(Player* p);
     int KiDC(Player* p);
