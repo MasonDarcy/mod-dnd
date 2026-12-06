@@ -146,6 +146,10 @@ public:
     }
 };
 
+// gear changed: the sheet (its Armour Class above all) goes out again on the next update, once the swap is done -
+// playtest 2026-12-05: new armour on, the AC shown stayed the old armour's
+static std::unordered_set<ObjectGuid> sGearChanged;
+
 class DndPlayerScript : public PlayerScript
 {
 public:
@@ -187,6 +191,7 @@ public:
 
     void OnPlayerLogout(Player* p) override
     {
+        sGearChanged.erase(p->GetGUID());
         ForgetCinema(p);                         // (the cast and the camera go, the view and the phase come back)
         ForgetJig(p);                            // (the spell jig's borrowed build goes back before anything is saved)
         ForgetReview(p);                         // (out of GM mode before anything is saved)
@@ -246,8 +251,20 @@ public:
             sClearHearthCooldown.insert(p->GetGUID());
     }
 
+    void OnPlayerEquip(Player* p, Item* /*it*/, uint8 /*bag*/, uint8 /*slot*/, bool /*update*/) override
+    {
+        sGearChanged.insert(p->GetGUID());
+    }
+
+    void OnPlayerUnequip(Player* p, Item* /*it*/) override
+    {
+        sGearChanged.insert(p->GetGUID());
+    }
+
     void OnPlayerUpdate(Player* p, uint32 diff) override
     {
+        if (!sGearChanged.empty() && sGearChanged.erase(p->GetGUID()) && p->IsInWorld())
+            PushSheet(p);
         UpdateCinema(p, diff);
         bool watching = InCinema(p);             // (a scene is playing: the world waits - its phase is the scene's)
         if (!watching)

@@ -4412,6 +4412,27 @@ namespace
                 CheckEq(c, ArmorClass(Bot(c)) - c.v["plain"], 1.0, "a +1 shield: one more AC than a plain one");
             });
         });
+        // playtest 2026-12-05: new armour on, the sheet kept the old armour's AC
+        add("common.new_gear_sends_the_new_ac", [=](Script& s)
+        {
+            AddBot(s, fig1);
+            s.Wait(500);
+            Act(s, [](Ctx& c)
+            {
+                sMsgs.clear();
+                Equip(Bot(c), EQUIPMENT_SLOT_OFFHAND, 9764);               // the Lionguard Shield +1
+            });
+            s.Wait(600);
+            Act(s, [](Ctx& c)
+            {
+                int shown = -1;
+                for (std::string const& m : sMsgs)
+                    if (m.rfind("S^", 0) == 0)
+                        if (std::vector<std::string> f = Split(m, '^'); f.size() > 9)
+                            shown = std::atoi(f[9].c_str());
+                CheckEq(c, shown, ArmorClass(Bot(c)), "the sheet went out again with the new AC");
+            });
+        });
         add("common.offhand_attack_needs_two_weapons", [=](Script& s)
         {
             AddBot(s, fig1);
