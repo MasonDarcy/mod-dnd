@@ -14391,7 +14391,9 @@ namespace
                 Bot(c)->NearTeleportTo(d->posX + 8.f, d->posY, d->posZ + 1.f, 0.f);
                 AckTeleport(Bot(c));
             });
-            s.Wait(1500);
+            // (the gate looks every 250 ms, once the far grid has loaded: after a long run, that can take a while)
+            s.Until([](Ctx& c) { return !IsRazorman() || DndZoneOf(Bot(c)) == 41; }, "the bot on the Thorn Road", 10000);
+            s.Wait(500);
             Act(s, [=](Ctx& c)
             {
                 if (IsRazorman() == false)
