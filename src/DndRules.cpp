@@ -1015,7 +1015,8 @@ namespace Dnd
                 armoured = true;
             }
             else if (t->Class == ITEM_CLASS_ARMOR && t->SubClass == ITEM_SUBCLASS_ARMOR_SHIELD)
-                bonus += 2;                       // shields: +2
+                bonus += armor >= 2 && armor <= 5 ? armor : 2;   // shields: +2, a magic one its own (Lionguard Shield +1:
+                                                                 // 3, tools/premium.py); a stock shield's WoW armour: +2
             else if (armor < 10)
                 bonus += armor;                   // magic: +1 rings and cloaks (stock armour off the chest doesn't count)
         }

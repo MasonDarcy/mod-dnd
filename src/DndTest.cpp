@@ -4400,6 +4400,18 @@ namespace
             ExpectDrop(s, 4, 0, "off hand: 4, no DEX on the damage");
             Expect(s, "a Bonus Action", [](Ctx& c) { return BotC(c)->bonusUsed; });
         });
+        // playtest 2026-12-05: every shield gave +2, a +1 shield too
+        add("common.a_magic_shield_adds_its_bonus", [=](Script& s)
+        {
+            AddBot(s, fig1);
+            Act(s, [](Ctx& c)
+            {
+                Equip(Bot(c), EQUIPMENT_SLOT_OFFHAND, 2362);               // a Shield: +2
+                c.v["plain"] = float(ArmorClass(Bot(c)));
+                Equip(Bot(c), EQUIPMENT_SLOT_OFFHAND, 9764);               // the Lionguard Shield +1: +3
+                CheckEq(c, ArmorClass(Bot(c)) - c.v["plain"], 1.0, "a +1 shield: one more AC than a plain one");
+            });
+        });
         add("common.offhand_attack_needs_two_weapons", [=](Script& s)
         {
             AddBot(s, fig1);
