@@ -129,7 +129,7 @@ INSERT INTO `creature_template` SELECT * FROM `dnd_tmp_ct`;
 DROP TEMPORARY TABLE `dnd_tmp_ct`;
 INSERT INTO `creature_template_model` (`CreatureID`, `Idx`, `CreatureDisplayID`, `DisplayScale`, `Probability`, `VerifiedBuild`) VALUES (9100021, 0, 3784, 1, 1, 0);
 CREATE TEMPORARY TABLE `dnd_tmp_ct` SELECT * FROM `creature_template` WHERE `entry` = 14304;
-UPDATE `dnd_tmp_ct` SET `entry` = 9100022, `name` = 'Kor''kron Escort', `subname` = NULL, `faction` = 35, `npcflag` = 1,
+UPDATE `dnd_tmp_ct` SET `entry` = 9100022, `name` = 'Kor''kron Escort', `subname` = NULL, `faction` = 14, `npcflag` = 0,
   `gossip_menu_id` = 0, `minlevel` = 1, `maxlevel` = 1, `AIName` = '', `ScriptName` = 'npc_dnd_combatant', `RegenHealth` = 0,
   `MovementType` = 0, `lootid` = 0, `mingold` = 0, `maxgold` = 0;
 INSERT INTO `creature_template` SELECT * FROM `dnd_tmp_ct`;
@@ -274,7 +274,7 @@ INSERT INTO `creature_template` SELECT * FROM `dnd_tmp_ct`;
 DROP TEMPORARY TABLE `dnd_tmp_ct`;
 INSERT INTO `creature_template_model` (`CreatureID`, `Idx`, `CreatureDisplayID`, `DisplayScale`, `Probability`, `VerifiedBuild`) VALUES (9100056, 0, 4642, 1, 1, 0);
 CREATE TEMPORARY TABLE `dnd_tmp_ct` SELECT * FROM `creature_template` WHERE `entry` = 3204;
-UPDATE `dnd_tmp_ct` SET `entry` = 9100057, `name` = 'Searer Krazz', `subname` = 'Burning Blade', `faction` = 35, `npcflag` = 1,
+UPDATE `dnd_tmp_ct` SET `entry` = 9100057, `name` = 'Searer Krazz', `subname` = 'Burning Blade', `faction` = 14, `npcflag` = 0,
   `gossip_menu_id` = 0, `minlevel` = 1, `maxlevel` = 1, `AIName` = '', `ScriptName` = 'npc_dnd_combatant', `RegenHealth` = 0,
   `MovementType` = 0, `lootid` = 0, `mingold` = 0, `maxgold` = 0;
 INSERT INTO `creature_template` SELECT * FROM `dnd_tmp_ct`;
@@ -322,7 +322,7 @@ INSERT INTO `creature_template` SELECT * FROM `dnd_tmp_ct`;
 DROP TEMPORARY TABLE `dnd_tmp_ct`;
 INSERT INTO `creature_template_model` (`CreatureID`, `Idx`, `CreatureDisplayID`, `DisplayScale`, `Probability`, `VerifiedBuild`) VALUES (9100065, 0, 15698, 1, 1, 0);
 CREATE TEMPORARY TABLE `dnd_tmp_ct` SELECT * FROM `creature_template` WHERE `entry` = 14304;
-UPDATE `dnd_tmp_ct` SET `entry` = 9100066, `name` = 'Snowfall Sentry', `subname` = 'Kor''kron', `faction` = 35, `npcflag` = 1,
+UPDATE `dnd_tmp_ct` SET `entry` = 9100066, `name` = 'Snowfall Sentry', `subname` = 'Kor''kron', `faction` = 14, `npcflag` = 0,
   `gossip_menu_id` = 0, `minlevel` = 1, `maxlevel` = 1, `AIName` = '', `ScriptName` = 'npc_dnd_combatant', `RegenHealth` = 0,
   `MovementType` = 0, `lootid` = 0, `mingold` = 0, `maxgold` = 0;
 INSERT INTO `creature_template` SELECT * FROM `dnd_tmp_ct`;

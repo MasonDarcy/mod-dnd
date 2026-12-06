@@ -14391,6 +14391,23 @@ namespace
             });
         });
 
+        // playtest 2026-12-05: the Snowfall Sentries stood friendly with nothing to say - a fight that could never start
+        add("razorman.a_fight_with_no_talk_is_hostile", [=](Script& s)
+        {
+            AddBot(s, atCamp);
+            Act(s, [=](Ctx& c)
+            {
+                if (notRazorman(c))
+                    return;
+                for (uint32 entry : { 9100022u, 9100057u, 9100066u })   // the Kor'kron Escort, Searer Krazz, the Sentries
+                {
+                    CreatureTemplate const* t = sObjectMgr->GetCreatureTemplate(entry);
+                    FactionTemplateEntry const* ft = t ? sFactionTemplateStore.LookupEntry(t->faction) : nullptr;
+                    Check(c, ft && ft->IsHostileToPlayers(), Acore::StringFormat("creature {} is hostile", entry));
+                    Check(c, t && !(t->npcflag & UNIT_NPC_FLAG_GOSSIP), Acore::StringFormat("creature {} has no talk", entry));
+                }
+            });
+        });
         add("razorman.an_unfinished_zone_stays_on_the_objectives", [=](Script& s)
         {
             // playtest 2026-12-05: out of the Downs onto the Thorn Road, the Objectives list swapped to the road's and the
