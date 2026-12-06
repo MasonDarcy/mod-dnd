@@ -161,7 +161,7 @@ INSERT INTO `dnd_story_rumor` (`id`, `zone`, `cond`, `text`) VALUES
 (8, 44, 'story:fireworks_spoiled', '"The Venture Co. men are crying into their beer. Their whole stock of fireworks went up in the hills at once."'),
 (9, 45, 'story:durotar_razormane', '"The Razormane in the red rocks have stopped raiding. They\'re eating, for once. Somebody fed them."'),
 (10, 45, 'story:letters_carried', '"The orphans\' letters to the Great-father went north. The matron gave them to a quillboar, of all things."'),
-(11, 43, 'story:kolkar_sworn', '"The Kolkar at the oasis have stopped raiding the road. Somebody gave Khan Ruuk his pride back."'),
+(11, 43, 'story:kolkar_sworn', '"The Koldkar at the hot spring have stopped raiding the road. Somebody gave Khan Ruuk his pride back."'),
 (12, 43, 'story:greench_slain', '"The thing in the hills that stole the caravans\' presents is dead. Good riddance."'),
 (13, 43, 'story:greench_friend', '"They say the big green thing in the hills gave a caravan its presents BACK. Wrapped."'),
 (14, 45, 'story:blade_scattered', '"The Burning Blade\'s gone from Dustwind Cave. Somebody went in and threw them out."'),

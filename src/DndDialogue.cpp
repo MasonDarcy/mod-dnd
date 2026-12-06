@@ -1776,7 +1776,10 @@ namespace Dnd
         if (GetEncounterDefBySpawn(c->GetSpawnId()))
             return -1;
         uint32 zone = c->GetMap()->GetZoneId(c->GetPhaseMask(), c->GetPositionX(), c->GetPositionY(), c->GetPositionZ());
-        if (!IsTownZone(zone))
+        // a campaign's own innkeeper keeps their inn wherever they stand (Razorman's camps on the road: the Downs' is in
+        // the Razorfen Downs zone, not a town - and making it one would change its fights)
+        bool ownInn = c->IsInnkeeper() && c->GetEntry() >= 9100000;
+        if (!IsTownZone(zone) && !ownInn)
             return -1;
         std::string name = c->GetName();
         std::transform(name.begin(), name.end(), name.begin(), [](unsigned char ch) { return char(std::tolower(ch)); });

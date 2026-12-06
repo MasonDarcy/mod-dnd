@@ -44,7 +44,7 @@ INSERT INTO `dnd_lair` VALUES
 (327, 7, 'call', 'Venture Co. Hired Hands', 'Another goblin comes running out of the fen with an armful of rockets.', '', 'Fire', 'DEX', 0, 0.0, 9100042, 1, '', 2),
 (327, 8, 'aid', 'Zuvrak''s Wind Riders', 'Wind riders wheel low over the fen and Sky-Captain Zuvrak''s javelins come down among the goblins.', '2d8', 'Piercing', 'DEX', 0, 0.0, 0, 0, 'if:wind_riders_free', 1),
 (327, 9, 'aid', 'Metzen', 'Out of the fog at a gallop comes Metzen the reindeer, antlers down and bells ringing.', '2d8', 'Piercing', 'DEX', 0, 0.0, 0, 0, 'if:metzen_freed', 1),
-(327, 10, 'aid', 'Khan Ruuk''s Arrows', 'Kolkar arrows hiss out of the dark. The khan said he''d send his hate north with you; he''s sent some of it early.', '2d6', 'Piercing', 'DEX', 0, 0.0, 0, 0, 'if:kolkar_sworn', 1),
+(327, 10, 'aid', 'Khan Ruuk''s Arrows', 'Koldkar arrows hiss out of the dark. The khan said he''d send his hate north with you; he''s sent some of it early.', '2d6', 'Piercing', 'DEX', 0, 0.0, 0, 0, 'if:kolkar_sworn', 1),
 (327, 11, 'mend', 'The Crossroads Carol', 'Up the road the Crossroads are still singing. It''s hard to stay frightened of fireworks while they are.', '2d4', 'Bludgeoning', 'DEX', 0, 0.0, 0, 0, 'if:crossroads_rallied', 1),
 (333, 1, 'phase', 'The Fel Gate Opens', 'Krazz drags his blade through the brazier and the cave wall splits along a seam of green fire. Something on the other side is very pleased to see you.', '2d8', 'Fire', 'DEX', 0, 0.0, 0, 50, '', 1),
 (333, 2, 'burst', 'Fel Fire', 'Green fire licks up out of the cracks in the cave floor.', '3d6', 'Fire', 'DEX', 14, 3.0, 0, 0, '', 1),
@@ -203,6 +203,30 @@ INSERT INTO `creature_template` SELECT * FROM `dnd_tmp_ct`;
 DROP TEMPORARY TABLE `dnd_tmp_ct`;
 INSERT INTO `creature_template_model` (`CreatureID`, `Idx`, `CreatureDisplayID`, `DisplayScale`, `Probability`, `VerifiedBuild`)
   SELECT 9102017, `Idx`, `CreatureDisplayID`, `DisplayScale`, `Probability`, 0 FROM `creature_template_model` WHERE `CreatureID` = 3309;
+CREATE TEMPORARY TABLE `dnd_tmp_ct` SELECT * FROM `creature_template` WHERE `entry` = 4522;
+UPDATE `dnd_tmp_ct` SET `entry` = 9102031, `name` = 'Mother Mudwallow', `subname` = 'Razorfen Innkeeper', `faction` = 35, `npcflag` = 65537,
+  `type` = 7, `gossip_menu_id` = 0, `minlevel` = 5, `maxlevel` = 5, `AIName` = '', `ScriptName` = '', `MovementType` = 0,
+  `lootid` = 0, `mingold` = 0, `maxgold` = 0, `flags_extra` = 0;
+INSERT INTO `creature_template` SELECT * FROM `dnd_tmp_ct`;
+DROP TEMPORARY TABLE `dnd_tmp_ct`;
+INSERT INTO `creature_template_model` (`CreatureID`, `Idx`, `CreatureDisplayID`, `DisplayScale`, `Probability`, `VerifiedBuild`)
+  SELECT 9102031, `Idx`, `CreatureDisplayID`, `DisplayScale`, `Probability`, 0 FROM `creature_template_model` WHERE `CreatureID` = 4522;
+CREATE TEMPORARY TABLE `dnd_tmp_ct` SELECT * FROM `creature_template` WHERE `entry` = 4440;
+UPDATE `dnd_tmp_ct` SET `entry` = 9102032, `name` = 'Burrba Thistlecoat', `subname` = 'Razorfen Innkeeper', `faction` = 35, `npcflag` = 65537,
+  `type` = 7, `gossip_menu_id` = 0, `minlevel` = 5, `maxlevel` = 5, `AIName` = '', `ScriptName` = '', `MovementType` = 0,
+  `lootid` = 0, `mingold` = 0, `maxgold` = 0, `flags_extra` = 0;
+INSERT INTO `creature_template` SELECT * FROM `dnd_tmp_ct`;
+DROP TEMPORARY TABLE `dnd_tmp_ct`;
+INSERT INTO `creature_template_model` (`CreatureID`, `Idx`, `CreatureDisplayID`, `DisplayScale`, `Probability`, `VerifiedBuild`)
+  SELECT 9102032, `Idx`, `CreatureDisplayID`, `DisplayScale`, `Probability`, 0 FROM `creature_template_model` WHERE `CreatureID` = 4440;
+CREATE TEMPORARY TABLE `dnd_tmp_ct` SELECT * FROM `creature_template` WHERE `entry` = 4531;
+UPDATE `dnd_tmp_ct` SET `entry` = 9102033, `name` = 'Old Tallowtusk', `subname` = 'Razorfen Innkeeper', `faction` = 35, `npcflag` = 65537,
+  `type` = 7, `gossip_menu_id` = 0, `minlevel` = 5, `maxlevel` = 5, `AIName` = '', `ScriptName` = '', `MovementType` = 0,
+  `lootid` = 0, `mingold` = 0, `maxgold` = 0, `flags_extra` = 0;
+INSERT INTO `creature_template` SELECT * FROM `dnd_tmp_ct`;
+DROP TEMPORARY TABLE `dnd_tmp_ct`;
+INSERT INTO `creature_template_model` (`CreatureID`, `Idx`, `CreatureDisplayID`, `DisplayScale`, `Probability`, `VerifiedBuild`)
+  SELECT 9102033, `Idx`, `CreatureDisplayID`, `DisplayScale`, `Probability`, 0 FROM `creature_template_model` WHERE `CreatureID` = 4531;
 
 -- each capital's graveyard: a death there is raised there (Brother Marrow beside it), not in the Horde lands outside
 DELETE FROM `graveyard_zone` WHERE `GhostZone` IN (1637) AND `Faction` <> 67;
@@ -223,6 +247,9 @@ INSERT INTO `creature` (`guid`, `id`, `map`, `spawnMask`, `phaseMask`, `equipmen
 (9003025, 9102015, 1, 1, 1, 0, 92.8, -4557.6, 54.7, 2.4, 300, 0, 0, 0),
 (9003026, 9102016, 1, 1, 1, 0, 1619.9, -4376.9, 12.3, 5.5, 300, 0, 0, 0),
 (9003027, 9102017, 1, 1, 1, 0, 1627.3, -4376.1, 12.1, 4.0, 300, 0, 0, 0),
+(9003071, 9102031, 1, 1, 1, 0, -4628.6, -2269.4, 83.9, 0.17, 300, 0, 0, 0),
+(9003072, 9102032, 1, 1, 1, 0, -2628.3, -1928.7, 97.9, 0.79, 300, 0, 0, 0),
+(9003073, 9102033, 1, 1, 1, 0, 87.6, -4560.6, 54.7, 0.52, 300, 0, 0, 0),
 (9003051, 6491, 1, 1, 1, 0, 1632.0, -4382.0, 12.2, 2.3, 300, 0, 0, 0);
 
 -- the Forsaken are undead (Turn Undead, holy water and the bane gear work on them)

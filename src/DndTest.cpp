@@ -4437,12 +4437,26 @@ namespace
             Cast(s, SPELL_OFFHAND_ATTACK);
             ExpectDrop(s, 7, 0, "with the style: 4 + STR 3 on the off-hand too");
         });
-        add("caster.no_offhand_attack", [=](Script& s)
+        add("common.offhand_attack_for_everyone", [=](Script& s)
         {
             AddBot(s, wiz1);
-            Expect(s, "a wizard doesn't get it", [](Ctx& c) { return !Bot(c)->HasSpell(SPELL_OFFHAND_ATTACK); });
+            Expect(s, "a wizard has it", [](Ctx& c) { return Bot(c)->HasSpell(SPELL_OFFHAND_ATTACK); });
             AddBot(s, { ROGUE, 1 });
-            Expect(s, "a rogue does", [](Ctx& c) { return Bot(c, 1)->HasSpell(SPELL_OFFHAND_ATTACK); });
+            Expect(s, "a rogue has it", [](Ctx& c) { return Bot(c, 1)->HasSpell(SPELL_OFFHAND_ATTACK); });
+        });
+        add("bard.offhand_attack_with_two_light_weapons", [=](Script& s)
+        {
+            AddBot(s, { BARD, 1 });
+            Act(s, [](Ctx& c) { Equip(Bot(c), EQUIPMENT_SLOT_MAINHAND, 2139); Equip(Bot(c), EQUIPMENT_SLOT_OFFHAND, 2139); });
+            Expect(s, "a bard has it", [](Ctx& c) { return Bot(c)->HasSpell(SPELL_OFFHAND_ATTACK); });
+            AddMob(s, {});
+            StartFight(s);
+            Rig(s, { 15, 15 }, 4);
+            Cast(s, SPELL_ATTACK);
+            Rig(s, { 15, 15 }, 4);
+            Cast(s, SPELL_OFFHAND_ATTACK);
+            ExpectCastOk(s);
+            Expect(s, "a Bonus Action", [](Ctx& c) { return BotC(c)->bonusUsed; });
         });
         add("treat.puzzle_easy_on_a_pass", [=](Script& s)
         {
@@ -8435,6 +8449,28 @@ namespace
             Cast(s, SPELL_DISPEL_MAGIC, -1);
             ExpectCastOk(s);
             Expect(s, "a friend's hold ends", [](Ctx& c) { return !BotC(c)->held; });
+        });
+        // playtest 2026-12-05: a netted hero stayed Restrained until the netter died - the STR save each turn was never rolled
+        add("conditions.a_netted_hero_strains_free", [=](Script& s)
+        {
+            AddBot(s, fig1);
+            AddMob(s, stuckAt(8.f));
+            StartFight(s);
+            Act(s, [](Ctx& c)
+            {
+                BotC(c)->restrained = true;
+                BotC(c)->restrainedBy = Mob(c)->GetGUID();
+            });
+            Rig(s, {}, 1);
+            NextTurn(s, true);
+            ExpectSaw(s, "still held fast");
+            Expect(s, "a failed STR save: still restrained, going nowhere",
+                [](Ctx& c) { return BotC(c)->restrained && BotC(c)->moveMax == 0.f; });
+            Rig(s, {}, 20);
+            NextTurn(s, true);
+            ExpectSaw(s, "tears free");
+            Expect(s, "a good one: free, and the turn goes on with its speed",
+                [](Ctx& c) { return !BotC(c)->restrained && BotC(c)->moveMax > 0.f && IsTurnOf(Bot(c)); });
         });
         add("spells3.thunder_step", [=](Script& s)
         {
@@ -14319,6 +14355,109 @@ namespace
                         Acore::StringFormat("bag slot {}: a 12-slot bag ({})", slot - INVENTORY_SLOT_BAG_START + 1,
                             bag ? std::to_string(bag->GetBagSize()) + " slots" : "empty"));
                 }
+            });
+        });
+
+        add("razorman.an_unfinished_zone_stays_on_the_objectives", [=](Script& s)
+        {
+            // playtest 2026-12-05: out of the Downs onto the Thorn Road, the Objectives list swapped to the road's and the
+            // Downs' open encounters vanished. Now the road's list says it, and the Downs stay under it, unfinished.
+            AddBot(s, atCamp);
+            s.Wait(1500);
+            Act(s, [=](Ctx& c)
+            {
+                if (notRazorman(c))
+                    return;
+                Check(c, DndZoneOf(Bot(c)) == 40, "the hero starts in the Downs");
+                ZoneDef const* road = GetZone(41);
+                EncounterDef const* e = road && !road->encounters.empty() ? GetEncounterDef(road->encounters.front()) : nullptr;
+                CreatureData const* d = e && !e->spawns.empty() ? sObjectMgr->GetCreatureData(e->spawns.front()) : nullptr;
+                Check(c, d != nullptr, "a spot on the Thorn Road");
+                if (!d)
+                    return;
+                sMsgs.clear();
+                Bot(c)->NearTeleportTo(d->posX + 8.f, d->posY, d->posZ + 1.f, 0.f);
+                AckTeleport(Bot(c));
+            });
+            s.Wait(1500);
+            Act(s, [=](Ctx& c)
+            {
+                if (IsRazorman() == false)
+                    return;
+                Check(c, DndZoneOf(Bot(c)) == 41, "on the Thorn Road");
+                Check(c, Saw("Q^The Thorn Road^"), "the list is the road's");
+                Check(c, Saw("QB^") && Saw("Unfinished: Razorfen Downs"), "the Downs stay under it, unfinished");
+                Check(c, Saw("isn't finished"), "and the log says so on the way in");
+            });
+        });
+        add("razorman.camp_innkeepers_keep_an_inn_on_the_ground", [=](Script& s)
+        {
+            // the Razorfen's camps on the road (tools/rm_endgame.py INNS, tools/rm_world.py CAMPS): each innkeeper, fire
+            // and lean-to stands on the server's own ground with nothing over it (Old Snoutmother once stood under a floor
+            // the players walked on); the Downs' innkeeper talks, keeps an inn and deals the tavern's games
+            BotOpt o = atCamp;
+            o.x = -4624.f;
+            o.y = -2266.f;
+            AddBot(s, o);
+            s.Wait(1500);
+            Act(s, [=](Ctx& c)
+            {
+                if (notRazorman(c))
+                    return;
+                Player* p = Bot(c);
+                Map* map = p->GetMap();
+                auto grounded = [&](std::string const& what, float x, float y, float z)
+                {
+                    map->LoadGrid(x, y);
+                    float ground = map->GetHeight(x, y, z + 3.f, true, 10.f);
+                    float top = map->GetHeight(x, y, z + 40.f, true, 60.f);
+                    Check(c, std::fabs(ground - z) < 0.8f,
+                        Acore::StringFormat("{} stands on the ground (spawn z {:.1f}, ground {:.1f})", what, z, ground));
+                    Check(c, top - ground < 2.f, Acore::StringFormat("nothing over {} (a surface at {:.1f})", what, top));
+                };
+                for (uint32 n = 0; n < 3; ++n)
+                {
+                    CreatureData const* d = sObjectMgr->GetCreatureData(9003071 + n);
+                    Check(c, d != nullptr, Acore::StringFormat("camp innkeeper {} is spawned", n + 1));
+                    if (!d)
+                        continue;
+                    CreatureTemplate const* ct = sObjectMgr->GetCreatureTemplate(d->id);
+                    Check(c, ct && (ct->npcflag & UNIT_NPC_FLAG_INNKEEPER), Acore::StringFormat("{} keeps an inn",
+                        ct ? ct->Name : "?"));
+                    grounded(ct ? ct->Name : "an innkeeper", d->posX, d->posY, d->posZ);
+                }
+                for (uint32 n = 1; n <= 6; ++n)
+                    if (GameObjectData const* g = sObjectMgr->GetGameObjectData(9005200 + n))
+                        grounded(n % 2 ? "a camp's fire" : "a camp's lean-to", g->posX, g->posY, g->posZ);
+                    else
+                        Check(c, false, Acore::StringFormat("camp prop {} is spawned", n));
+
+                std::list<Creature*> inn;
+                p->GetCreatureListWithEntryInGrid(inn, 9102031, 30.f);   // Mother Mudwallow, the Downs
+                Check(c, !inn.empty(), "the Downs' innkeeper is by her fire");
+                if (inn.empty())
+                    return;
+                Creature* k = inn.front();
+                Check(c, IsTownsfolk(k), "she talks like a villager, though the Downs aren't a town");
+                sMsgs.clear();
+                Check(c, StartTownTalk(p, k), "the talk opens");
+                std::string home, games;
+                for (std::string const& m : sMsgs)
+                {
+                    if (m.find("(Make this inn your home.)") != std::string::npos)
+                        home = m;
+                    if (m.find("(Sit down for a game of chance.)") != std::string::npos)
+                        games = m;
+                }
+                Check(c, !home.empty(), "she offers her inn as a home");
+                Check(c, !games.empty(), "and a game of dice or cards");
+                if (!home.empty())
+                {
+                    ClearMsgs();
+                    HandleClientMessage(p, "say^" + home.substr(3, home.find('^', 3) - 3));
+                    Check(c, SawBy(p, "Your hearthstone will bring you home"), "picking it makes the camp home");
+                }
+                CloseDialogue(p, false);
             });
         });
 

@@ -82,7 +82,18 @@ DELETE e FROM `game_event_gameobject` e
  WHERE e.`eventEntry` = 2 AND g.`map` = 1 AND g.`id` <> 180715
    AND g.`position_x` BETWEEN 1350 AND 2100 AND g.`position_y` BETWEEN -4900 AND -4050;
 DELETE FROM `gameobject` WHERE `id` = 180715;
--- the story's Winter Veil props
+-- stock creatures renamed for the story (RENAMES)
+UPDATE `creature_template` SET `name` = 'Hot Spring Snapjaw' WHERE `entry` = 3461;
+-- the Razorfen camps' fires and lean-tos (CAMPS)
+DELETE FROM `gameobject_template` WHERE `entry` BETWEEN 9106101 AND 9106119;
+DELETE FROM `gameobject_template_addon` WHERE `entry` BETWEEN 9106101 AND 9106119;
+INSERT INTO `gameobject_template` (`entry`, `type`, `displayId`, `name`, `size`) VALUES
+(9106101, 5, 12100, 'Camp Fire', 1.3),
+(9106102, 5, 12074, '', 1.0);
+INSERT INTO `gameobject_template_addon` (`entry`, `faction`, `flags`) VALUES
+(9106101, 0, 16),
+(9106102, 0, 16);
+-- the story's Winter Veil props, and the camps'
 DELETE FROM `gameobject` WHERE `guid` BETWEEN 9005001 AND 9005299;
 INSERT INTO `gameobject` (`guid`, `id`, `map`, `spawnMask`, `phaseMask`, `position_x`, `position_y`, `position_z`,
   `orientation`, `rotation0`, `rotation1`, `rotation2`, `rotation3`, `spawntimesecs`, `animprogress`, `state`) VALUES
@@ -102,7 +113,13 @@ INSERT INTO `gameobject` (`guid`, `id`, `map`, `spawnMask`, `phaseMask`, `positi
 (9005014, 178426, 1, 1, 1, 1930.0, -4243.5, 42.1, 1.6, 0, 0, 0.71736, 0.69671, 300, 100, 1),
 (9005015, 180798, 1, 1, 1, 1914.5, -4129.0, 43.6, 0.4, 0, 0, 0.19867, 0.98007, 300, 100, 1),
 (9005016, 180798, 1, 1, 1, 1925.0, -4129.0, 43.6, 2.8, 0, 0, 0.98545, 0.16997, 300, 100, 1),
-(9005017, 178431, 1, 1, 1, 1919.8, -4131.0, 43.6, 1.6, 0, 0, 0.71736, 0.69671, 300, 100, 1);
+(9005017, 178431, 1, 1, 1, 1919.8, -4131.0, 43.6, 1.6, 0, 0, 0.71736, 0.69671, 300, 100, 1),
+(9005201, 9106101, 1, 1, 1, -4626.0, -2269.0, 83.9, 0.0, 0, 0, 0.00000, 1.00000, 300, 100, 1),
+(9005202, 9106102, 1, 1, 1, -4631.7, -2270.0, 83.9, 0.17, 0, 0, 0.08490, 0.99639, 300, 100, 1),
+(9005203, 9106101, 1, 1, 1, -2626.5, -1926.9, 97.8, 0.0, 0, 0, 0.00000, 1.00000, 300, 100, 1),
+(9005204, 9106102, 1, 1, 1, -2630.6, -1931.0, 98.0, 0.79, 0, 0, 0.38481, 0.92300, 300, 100, 1),
+(9005205, 9106101, 1, 1, 1, 89.9, -4559.3, 54.6, 0.0, 0, 0, 0.00000, 1.00000, 300, 100, 1),
+(9005206, 9106102, 1, 1, 1, 84.8, -4562.2, 54.7, 0.52, 0, 0, 0.25708, 0.96639, 300, 100, 1);
 -- the snow scenery (tools/make_scenery.py, tools/rm_scenery.json): decoration on the Barrens, Durotar and Orgrimmar
 DELETE FROM `gameobject_template` WHERE `entry` BETWEEN 9106001 AND 9106099;
 DELETE FROM `gameobject_template_addon` WHERE `entry` BETWEEN 9106001 AND 9106099;

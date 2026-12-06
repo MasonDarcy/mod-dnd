@@ -233,13 +233,36 @@ namespace Dnd
         }
     }
 
-    // "Q^zone^done^total^name|cleared^..." for the zone the player stands in; "Q" alone hides the tracker
+    // the built zones with encounters below a level that aren't finished yet, earliest (lowest level) first: the
+    // story's chapters still open behind the one in hand
+    static std::vector<ZoneDef const*> Unfinished(Player* p, uint32 belowLevel)
+    {
+        std::vector<ZoneDef const*> out;
+        for (auto const& [id, zd] : sZones)
+            if (!zd.encounters.empty() && zd.minLevel < CLOSED_ZONE_LEVEL && zd.minLevel < belowLevel)
+                if (auto [done, total] = Count(p, zd); done < total)
+                    out.push_back(&zd);
+        std::stable_sort(out.begin(), out.end(), [](ZoneDef const* a, ZoneDef const* b) { return a->minLevel < b->minLevel; });
+        return out;
+    }
+
+    // "Q^zone^done^total^name|cleared^..." for the zone the player stands in; "Q" alone hides the tracker. Under the
+    // list, "QB^text" notes: the earlier zones left unfinished (playtest 2026-12-05: walking out of the Downs swapped the
+    // list for the Thorn Road's and the Downs' open encounters vanished from it). Standing where no zone has encounters,
+    // the list is the earliest unfinished zone the character is up to, so the tracker never just empties mid-story.
     void PushProgress(Player* p)
     {
         auto g = sGate.find(p->GetGUID());
         ZoneDef const* z = g == sGate.end() ? nullptr : GetZone(g->second.zoneId);
-        Send(p, "MC");
+        bool away = false;
         if (!z || z->encounters.empty())
+        {
+            std::vector<ZoneDef const*> open = Unfinished(p, uint32(p->GetLevel()) + 1);
+            z = open.empty() ? nullptr : open.front();
+            away = z != nullptr;
+        }
+        Send(p, "MC");
+        if (!z)
         {
             Send(p, "Q");
             Send(p, "ME");
@@ -277,6 +300,16 @@ namespace Dnd
                 msg += part;
             }
         Send(p, msg);
+        if (away)
+            Send(p, "QB^|cff909090You're outside it now: its encounters are on your map.|r");
+        int shown = 0;
+        for (ZoneDef const* b : Unfinished(p, z->minLevel))
+        {
+            if (b == z || ++shown > 3)
+                continue;
+            auto [bd, bt] = Count(p, *b);
+            Send(p, Acore::StringFormat("QB^|cffff9933Unfinished: {} ({} / {})|r", b->name, bd, bt));
+        }
     }
 
     // ------------------------------------------------------------------ the gate
@@ -320,6 +353,16 @@ namespace Dnd
             uint32 zid = z ? z->id : 0;
             if (zid != g.zoneId)
             {
+                // from a zone with encounters left into another that has its own: say so, and that the old one stays
+                // on the list (PushProgress)
+                ZoneDef const* from = GetZone(g.zoneId);
+                if (from && z && !z->encounters.empty() && !from->encounters.empty())
+                {
+                    auto [fd, ft] = Count(p, *from);
+                    if (fd < ft)
+                        Log(p, Acore::StringFormat("|cffffd100You've come into {}: the Objectives list shows its encounters now. "
+                            "{} isn't finished ({} / {}) - it stays on the list below them.|r", z->name, from->name, fd, ft));
+                }
                 g.zoneId = zid;
                 // into a zone above the character's level: a warning, once (again only after a while, so walking
                 // along a border doesn't repeat it)

@@ -2183,6 +2183,22 @@ namespace Dnd
             c.slowed = false;
         }
         SpellTurnReset(e, c);                       // Haste, Slow; the short spells that run out now
+        if (c.restrained && c.player && !c.downed && !c.lairHeld)
+        {
+            // a net, a grip, vines: the STR save the narration promised (playtest 2026-12-05: a netted hero stayed stuck
+            // until the netter died). Torn free, the turn goes on as usual; held fast, speed 0 - they can still attack (at
+            // disadvantage) and cast, as the Restrained condition allows. (A lair's grip lets go with the round.)
+            int dc = ConditionDC(c.restrainedBy);
+            D20Result r = RollD20(SaveBonus(u, STR), 0);
+            bool freed = r.total >= dc;
+            Broadcast(e, Acore::StringFormat("{} strains against what holds them: STR {} vs DC {} - {}", c.name, r.text, dc,
+                freed ? "|cff40ff40tears free|r" : "|cffff4040still held fast|r"));
+            if (freed)
+            {
+                c.restrained = false;
+                c.restrainedBy.Clear();
+            }
+        }
         if (c.restrained)
             c.moveMax = 0.f;                         // Entangle: going nowhere
         c.lastPos = u->GetPosition();

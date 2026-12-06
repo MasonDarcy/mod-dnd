@@ -7230,7 +7230,8 @@ namespace Dnd
             case SPELL_SHAPE_SABRETOOTH:    return druid && lvl >= 6 && IsSubclass(p, "Moon");
             case SPELL_RANGED_ATTACK:       return true;     // anyone can shoot what's in the ranged slot (a cleric's light
                                                              // crossbow is a simple weapon; the unproficient just lack the bonus)
-            case SPELL_OFFHAND_ATTACK:      return !IsCaster(p) || HasPact(p, "Blade");
+            case SPELL_OFFHAND_ATTACK:      return true;     // anyone can fight with a light weapon in each hand (5e two-
+                                                             // weapon fighting: no class needed; playtest 2026-12-05, a bard)
             case SPELL_SECOND_WIND:         return cls == CLASS_FIGHTER;
             case SPELL_ACTION_SURGE:        return cls == CLASS_FIGHTER && lvl >= 2;
             case SPELL_TRIP_ATTACK:
