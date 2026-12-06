@@ -82,8 +82,10 @@ DELETE e FROM `game_event_gameobject` e
  WHERE e.`eventEntry` = 2 AND g.`map` = 1 AND g.`id` <> 180715
    AND g.`position_x` BETWEEN 1350 AND 2100 AND g.`position_y` BETWEEN -4900 AND -4050;
 DELETE FROM `gameobject` WHERE `id` = 180715;
--- stock creatures renamed for the story (RENAMES)
+-- stock creatures renamed for the story (RENAMES), and critters swapped for the snow (CRITTER_SWAPS)
 UPDATE `creature_template` SET `name` = 'Hot Spring Snapjaw' WHERE `entry` = 3461;
+UPDATE `creature` SET `id` = CASE `guid` % 3 WHEN 0 THEN 721 WHEN 1 THEN 1412 ELSE 883 END, `equipment_id` = 0
+ WHERE `map` = 1 AND `id` IN (3300) AND `position_x` BETWEEN -1100 AND 1400 AND `position_y` BETWEEN -5600 AND -3950;
 -- the Razorfen camps' fires and lean-tos (CAMPS)
 DELETE FROM `gameobject_template` WHERE `entry` BETWEEN 9106101 AND 9106119;
 DELETE FROM `gameobject_template_addon` WHERE `entry` BETWEEN 9106101 AND 9106119;
